@@ -325,11 +325,38 @@ class UsageCommandTests(HermeticUsageTests):
         self.assertEqual(quota.usage_plan_state(stale, NOW), "unknown")
         self.assertEqual(quota.usage_plan_state(expired, NOW), "unknown")
 
-    def test_plan_state_conserves_below_twenty_even_at_high_health(self) -> None:
+    def test_plan_state_surplus_below_twenty_at_high_health(self) -> None:
         row = quota.UsageRow("x", "X", window(90, 10, 3_600), False, None)
 
         self.assertGreater(quota._lane_health(row.window, NOW), 2)
-        self.assertEqual(quota.usage_plan_state(row, NOW), "conserve")
+        self.assertEqual(quota.usage_plan_state(row, NOW), "surplus")
+
+    def test_plan_state_surplus_guardrails(self) -> None:
+        two_days = 48 * 3_600
+        cases = (
+            ("no remaining quota", window(100, 0, 3_600), "conserve"),
+            # A long synthetic window keeps health above 2 even past the reset limit.
+            (
+                "reset just outside 48 hours",
+                window(90, 10, two_days + 1, 25 * two_days),
+                "conserve",
+            ),
+            ("below surplus health", window(90, 10, 12 * 3_600), "conserve"),
+            (
+                "reset at 48 hours with health exactly 2",
+                window(90, 10, two_days, 20 * two_days),
+                "surplus",
+            ),
+            (
+                "duration exactly 48 hours",
+                window(90, 10, 3_600, two_days),
+                "conserve",
+            ),
+        )
+        for label, quota_window, expected in cases:
+            with self.subTest(label=label):
+                row = quota.UsageRow("x", "X", quota_window, False, None)
+                self.assertEqual(quota.usage_plan_state(row, NOW), expected)
 
     def test_plan_state_conserves_below_planning_health_floor(self) -> None:
         row = quota.UsageRow(
@@ -389,8 +416,8 @@ class UsageCommandTests(HermeticUsageTests):
         self.assertEqual(out.count("(cached fallback)"), 1)
         self.assertTrue(
             out.rstrip().endswith(
-                "surplus Codex weekly (Cx): pull forward at most one ready, "
-                "verifiable task; stop after one accepted artifact"
+                "surplus Codex weekly (Cx): work down the ready, verifiable job list; "
+                "do not create work for quota alone"
             )
         )
 
@@ -405,8 +432,8 @@ class UsageCommandTests(HermeticUsageTests):
 
         self.assertEqual(
             quota._usage_recommendation([conserve, surplus, on_pace], NOW),
-            "surplus S: pull forward at most one ready, verifiable task; "
-            "stop after one accepted artifact",
+            "surplus S: work down the ready, verifiable job list; "
+            "do not create work for quota alone",
         )
         self.assertEqual(
             quota._usage_recommendation([conserve, on_pace], NOW),
@@ -431,8 +458,32 @@ class UsageCommandTests(HermeticUsageTests):
         self.assertEqual(payload["providers"]["glm"]["state"], "on_pace")
         self.assertEqual(
             payload["recommendation"],
-            "surplus Codex weekly (Cx): pull forward at most one ready, "
-            "verifiable task; stop after one accepted artifact",
+            "surplus Codex weekly (Cx): work down the ready, verifiable job list; "
+            "do not create work for quota alone",
+        )
+
+    def test_planned_claude_weekly_surplus_at_nine_percent(self) -> None:
+        reset_delta = 2 * 3_600 + 60
+        claude = quota.ClaudeUsage(window(91, 9, reset_delta), None, None, NOW)
+        self.stub_refresh("claude", claude)
+
+        code, plain = self.run_usage(["--plan"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("Claude weekly (Cl) 9%!! · 2h [surplus]", plain.splitlines())
+
+        code, encoded = self.run_usage(["--json", "--plan"])
+
+        self.assertEqual(code, 0)
+        self.assertEqual(
+            json.loads(encoded)["providers"]["claude"],
+            {
+                "remaining_percent": 9,
+                "resets_at": NOW + reset_delta,
+                "stale": False,
+                "error": None,
+                "state": "surplus",
+            },
         )
 
     def test_main_dispatches_usage_flags_past_ag_parser(self) -> None:
@@ -567,19 +618,22 @@ class ClaudeMainPaceTests(HermeticUsageTests):
             out,
         )
         self.assertIn(
-            "Fable is lagging its weekly pace: consider one bounded Fable "
-            "judgment pass on ready work",
+            "Fable is lagging its weekly pace: work down ready, verifiable, "
+            "zero-debt Fable jobs while the surplus guardrails hold",
             out,
         )
         # Pace lines sit between the provider rows and the old recommendation.
         self.assertLess(
             out.index("Cursor monthly (Cu)"), out.index("Main Claude weekly")
         )
-        self.assertLess(out.index("Main Claude weekly"), out.index("judgment pass"))
+        self.assertLess(
+            out.index("Main Claude weekly"),
+            out.index("Fable is lagging its weekly pace"),
+        )
         self.assertTrue(
             out.rstrip().endswith(
-                "surplus Codex weekly (Cx): pull forward at most one ready, "
-                "verifiable task; stop after one accepted artifact"
+                "surplus Codex weekly (Cx): work down the ready, verifiable job list; "
+                "do not create work for quota alone"
             )
         )
         self.assertNotIn("free", out.lower())
@@ -1029,7 +1083,7 @@ class ClaudeMainPaceTests(HermeticUsageTests):
                 self.assertIn("Claude weekly (Cl) 91%", out)
                 self.assert_pace_line(out, "n/a", "30% used, pace -20.0 pts")
                 self.assertTrue(
-                    out.rstrip().endswith("stop after one accepted artifact")
+                    out.rstrip().endswith("do not create work for quota alone")
                 )
                 self.assertIsNone(pace["overall"])
                 self.assertEqual(pace["fable"]["utilization"], 30.0)
@@ -1068,7 +1122,7 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         self.assertEqual(code, 0)
         self.assertIn("Codex weekly (Cx) 75%", out)
         self.assert_pace_line(out, "n/a", "n/a")
-        self.assertTrue(out.rstrip().endswith("stop after one accepted artifact"))
+        self.assertTrue(out.rstrip().endswith("do not create work for quota alone"))
         self.assertEqual(
             json.loads(encoded)["claude_main_pace"],
             {

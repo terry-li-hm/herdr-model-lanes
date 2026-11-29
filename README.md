@@ -266,16 +266,18 @@ suppressing the others; the exit code is nonzero only if every provider
 fails or the invocation is invalid.
 
 `ag usage --plan` adds a read-only planning state to every row. `unknown`
-means the window is missing, stale, or expired. `conserve` means less than
-20% remains or capacity is more than 5% behind the window's pace. Planning
-uses this 5% tolerance to absorb rounded provider data. `surplus` means a
-window longer than 48 hours resets within 48 hours with at least 20% remaining
-and at least twice the required pace. Every other healthy window is `on_pace`.
-The routing health threshold remains unchanged.
-The summary may recommend pulling forward at most one ready, verifiable task,
-and stops after one accepted artifact. Capacity is not demand, so the command
-never recommends creating work merely to consume quota. With `--json --plan`,
-each provider includes `state` and the top level includes `recommendation`.
+means the window is missing, stale, expired, or has no reset time. `surplus`
+means a window longer than 48 hours resets within the next 48 hours and has
+a positive remaining quota share at least twice its remaining time share.
+Outside that surplus case, less than 20% remaining is `conserve`, including
+near reset when surplus health is insufficient. Windows more than 5% behind
+pace are also `conserve`; this planning tolerance absorbs rounded provider
+data. All other windows are `on_pace`. The picker is unchanged.
+
+When there is surplus, the summary recommends: “work down the ready,
+verifiable job list; do not create work for quota alone”. Capacity is not
+demand. With `--json --plan`, each provider includes `state` and the top level
+includes `recommendation`.
 
 Kill rule: if Herdr's plugin action log shows no `route` invocation in the
 two weeks after landing, delete the route action.

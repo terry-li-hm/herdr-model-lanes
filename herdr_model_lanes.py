@@ -2547,8 +2547,8 @@ def _claude_main_pace_lines(pace: ClaudeMainPace) -> list[str]:
         )
     if pace.fable_lagging:
         lines.append(
-            "Fable is lagging its weekly pace: consider one bounded Fable "
-            "judgment pass on ready work"
+            "Fable is lagging its weekly pace: work down ready, verifiable, "
+            "zero-debt Fable jobs while the surplus guardrails hold"
         )
     return lines
 
@@ -2583,14 +2583,16 @@ def usage_plan_state(row: UsageRow, now: int) -> str:
         return "unknown"
     remaining = max(0, min(100, window.remaining_percent))
     health = _lane_health(window, now)
-    if remaining < 20 or health is None or health < PLANNING_HEALTH_FLOOR:
-        return "conserve"
     if (
-        window.window_seconds > SURPLUS_RESET_WINDOW_SECS
+        remaining > 0
+        and window.window_seconds > SURPLUS_RESET_WINDOW_SECS
         and window.resets_at - now <= SURPLUS_RESET_WINDOW_SECS
+        and health is not None
         and health >= SURPLUS_HEALTH
     ):
         return "surplus"
+    if remaining < 20 or health is None or health < PLANNING_HEALTH_FLOOR:
+        return "conserve"
     return "on_pace"
 
 
@@ -2600,8 +2602,8 @@ def _usage_recommendation(rows: list[UsageRow], now: int) -> str:
     if surplus_labels:
         labels = ", ".join(surplus_labels)
         return (
-            f"surplus {labels}: pull forward at most one ready, verifiable task; "
-            "stop after one accepted artifact"
+            f"surplus {labels}: work down the ready, verifiable job list; "
+            "do not create work for quota alone"
         )
     if any(state == "on_pace" for _, state in states):
         return (
@@ -2621,9 +2623,9 @@ def _usage_parser(*, add_help: bool = True) -> argparse.ArgumentParser:
             "and reset time. Providers: Codex, Claude, Grok, GLM, Antigravity, "
             "Kimi Code, Cursor. A failed provider shows n/a with its error; the "
             "exit code is nonzero only if every provider fails. --plan marks "
-            "each row unknown, conserve, on_pace, or surplus. Surplus may pull "
-            "forward at most one ready, verifiable task and stops after one "
-            "accepted artifact. Capacity is not demand."
+            "each row unknown, conserve, on_pace, or surplus. For surplus, "
+            "work down the ready, verifiable job list; do not create work for "
+            "quota alone. Capacity is not demand."
         ),
         add_help=add_help,
     )
