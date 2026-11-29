@@ -13,10 +13,12 @@ from __future__ import annotations
 import argparse
 import fcntl
 import json
+import math
 import os
 import queue
 import select
 import shlex
+import stat
 import subprocess
 import sys
 import tempfile
@@ -61,6 +63,16 @@ TOKEN_NAMES = (TOKEN_LEGACY_NAME, TOKEN_CORE_NAME, TOKEN_OTHER_NAME)
 TOKEN_TTL_MS = 2 * 60 * 60 * 1000
 CODEX_CACHE_FILENAME = "codex-quota.json"
 CLAUDE_CACHE_FILENAME = "claude-quota.json"
+CLAUDE_MAIN_PROFILE_DIRNAME = ".claude-account6"
+CLAUDE_MAIN_PROFILES_DIRNAME = "profiles"
+CLAUDE_STATUSLINE_CACHE_FILENAME = "claude-statusline.json"
+CLAUDE_SCOPED_CACHE_FILENAME = "claude-scoped-limit.json"
+CLAUDE_PACE_CACHE_MAX_BYTES = 64 * 1024
+CLAUDE_PACE_MAX_AGE_SECS = 2 * 3_600
+CLAUDE_PACE_MAX_AHEAD_SECS = 60
+CLAUDE_PACE_MAX_RESET_SPAN_SECS = 7 * 86_400
+CLAUDE_PACE_LAG_POINTS = -15.0
+CLAUDE_PACE_SCOPE = "Fable"
 GROK_CACHE_FILENAME = "grok-quota.json"
 GLM_CACHE_FILENAME = "glm-quota.json"
 ANTIGRAVITY_CACHE_FILENAME = "antigravity-quota.json"
@@ -96,6 +108,45 @@ class QuotaWindow:
     remaining_percent: int
     resets_at: int | None
     window_seconds: int = ROUTE_WINDOW_SECONDS
+
+
+@dataclass(frozen=True)
+class ClaudePaceReading:
+    """One validated main-account weekly utilization reading."""
+
+    utilization: float
+    elapsed_percent: float
+    pace_points: float
+    observed_at: int
+    resets_at: int
+
+
+@dataclass(frozen=True)
+class ClaudeMainPace:
+    """Main Claude account weekly pace; either side may be unavailable."""
+
+    overall: ClaudePaceReading | None
+    fable: ClaudePaceReading | None
+
+    @property
+    def comparable(self) -> bool:
+        return (
+            self.overall is not None
+            and self.fable is not None
+            and self.overall.resets_at == self.fable.resets_at
+        )
+
+    @property
+    def overall_ahead_of_fable(self) -> bool | None:
+        if not self.comparable:
+            return None
+        return self.overall.utilization > self.fable.utilization
+
+    @property
+    def fable_lagging(self) -> bool | None:
+        if self.fable is None:
+            return None
+        return self.fable.pace_points < CLAUDE_PACE_LAG_POINTS
 
 
 @dataclass(frozen=True)
@@ -2278,6 +2329,248 @@ def collect_usage(force: bool, state_dir: Path, now: int) -> list[UsageRow]:
     return rows
 
 
+def _claude_main_profile_dir(state_dir: Path) -> Path | None:
+    """Resolve the main Claude profile cache directory, refusing symlinks.
+
+    Only ``<state_dir>/profiles/<main account>`` is consulted, or the
+    state dir itself when it already is that exact path. Symlinked
+    ``profiles`` or profile directories, and any other direct profile
+    dir, are unavailable so a caller's profile setting or a planted link
+    cannot redirect the reading into another profile.
+    """
+    base = Path(os.path.normpath(state_dir))
+    parent = Path(os.path.dirname(base))
+    if parent.name == CLAUDE_MAIN_PROFILES_DIRNAME:
+        # A direct profile state dir: only the exact main profile is ours.
+        if base.name != CLAUDE_MAIN_PROFILE_DIRNAME:
+            return None
+        try:
+            if not stat.S_ISDIR(parent.lstat().st_mode):
+                return None
+        except OSError:
+            return None
+        target = base
+    else:
+        if base.name == CLAUDE_MAIN_PROFILES_DIRNAME or base.name.startswith(
+            "profile-"
+        ):
+            return None
+        profiles = base / CLAUDE_MAIN_PROFILES_DIRNAME
+        try:
+            if os.path.lexists(profiles) and not stat.S_ISDIR(profiles.lstat().st_mode):
+                return None
+        except OSError:
+            return None
+        target = profiles / CLAUDE_MAIN_PROFILE_DIRNAME
+    try:
+        info = target.lstat()
+    except OSError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    return target
+
+
+def _read_pace_cache_file(path: Path) -> bytes | None:
+    """Bounded, symlink-refusing, nonblocking read of a small cache file."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+    except OSError:
+        return None
+    try:
+        info = os.fstat(fd)
+        if not stat.S_ISREG(info.st_mode):
+            return None
+        chunks: list[bytes] = []
+        remaining = CLAUDE_PACE_CACHE_MAX_BYTES + 1
+        while remaining > 0:
+            chunk = os.read(fd, min(remaining, 8192))
+            if not chunk:
+                break
+            chunks.append(chunk)
+            remaining -= len(chunk)
+        payload = b"".join(chunks)
+    except OSError:
+        return None
+    finally:
+        os.close(fd)
+    if len(payload) > CLAUDE_PACE_CACHE_MAX_BYTES:
+        return None
+    return payload
+
+
+def _load_pace_document(path: Path) -> object:
+    payload = _read_pace_cache_file(path)
+    if payload is None:
+        return None
+    try:
+        document = json.loads(payload.decode("utf-8"))
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    return document
+
+
+def _is_pace_number(value: object) -> bool:
+    """A non-bool int or float; every int is finite, floats must be.
+
+    ``math.isfinite`` raises ``OverflowError`` for ints too large for a
+    float, so ints are not converted here.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return False
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return True
+
+
+def _pace_float(value: object) -> float | None:
+    """Convert a validated number without raising on oversized ints."""
+    try:
+        return float(value)
+    except OverflowError:
+        return None
+
+
+def _pace_epoch(value: object) -> int | None:
+    """A whole, positive epoch number; None for anything else."""
+    if not _is_pace_number(value):
+        return None
+    epoch = int(value)
+    if epoch <= 0 or value != epoch:
+        return None
+    return epoch
+
+
+def _pace_reading(
+    utilization_raw: object, observed_raw: object, resets_raw: object, now: int
+) -> ClaudePaceReading | None:
+    """Validate one weekly reading against ``now``; None when unusable."""
+    if not _is_pace_number(utilization_raw):
+        return None
+    utilization = _pace_float(utilization_raw)
+    observed_at = _pace_epoch(observed_raw)
+    resets_at = _pace_epoch(resets_raw)
+    if (
+        utilization is None
+        or not 0.0 <= utilization <= 100.0
+        or observed_at is None
+        or resets_at is None
+    ):
+        return None
+    age = now - observed_at
+    if age > CLAUDE_PACE_MAX_AGE_SECS or age < -CLAUDE_PACE_MAX_AHEAD_SECS:
+        return None
+    if resets_at <= now or resets_at <= observed_at:
+        return None
+    if resets_at - observed_at > CLAUDE_PACE_MAX_RESET_SPAN_SECS:
+        return None
+    week = ROUTE_WINDOW_SECONDS
+    elapsed_seconds = observed_at - (resets_at - week)
+    elapsed_percent = elapsed_seconds / week * 100.0
+    pace_points = utilization - elapsed_percent
+    return ClaudePaceReading(
+        utilization, elapsed_percent, pace_points, observed_at, resets_at
+    )
+
+
+def read_claude_main_pace(state_dir: Path, now: int) -> ClaudeMainPace:
+    """Read the main Claude account's weekly pace from native caches.
+
+    Read-only: no refresh, network, or credential access. Each side is
+    validated independently and fails soft to ``None``.
+    """
+    profile_dir = _claude_main_profile_dir(state_dir)
+    if profile_dir is None:
+        return ClaudeMainPace(None, None)
+    overall: ClaudePaceReading | None = None
+    document = _load_pace_document(profile_dir / CLAUDE_STATUSLINE_CACHE_FILENAME)
+    if isinstance(document, dict):
+        captured_at = document.get("captured_at")
+        seven_day = document.get("seven_day")
+        if isinstance(seven_day, dict):
+            overall = _pace_reading(
+                seven_day.get("utilization"),
+                captured_at,
+                seven_day.get("resets_at"),
+                now,
+            )
+    fable: ClaudePaceReading | None = None
+    document = _load_pace_document(profile_dir / CLAUDE_SCOPED_CACHE_FILENAME)
+    if isinstance(document, dict) and document.get("scope") == CLAUDE_PACE_SCOPE:
+        fable = _pace_reading(
+            document.get("utilization"),
+            document.get("fetched_at"),
+            document.get("resets_at"),
+            now,
+        )
+    return ClaudeMainPace(overall, fable)
+
+
+def _pace_reading_to_dict(reading: ClaudePaceReading | None) -> dict | None:
+    if reading is None:
+        return None
+    return {
+        "utilization": reading.utilization,
+        "elapsed_percent": reading.elapsed_percent,
+        "pace_points": reading.pace_points,
+        "observed_at": reading.observed_at,
+        "resets_at": reading.resets_at,
+    }
+
+
+def _format_signed(value: float) -> str:
+    return f"{value:+.1f}"
+
+
+def _format_pace_side(reading: ClaudePaceReading | None) -> str:
+    if reading is None:
+        return "n/a"
+    return f"{reading.utilization:.0f}% used, pace {_format_signed(reading.pace_points)} pts"
+
+
+def _claude_main_pace_lines(pace: ClaudeMainPace) -> list[str]:
+    """Text for ``--plan``: one summary line plus concise flag guidance."""
+    summary = (
+        "Main Claude weekly pace: "
+        f"overall {_format_pace_side(pace.overall)}; "
+        f"Fable {_format_pace_side(pace.fable)}"
+    )
+    lines = [summary]
+    ahead = pace.overall_ahead_of_fable
+    if ahead:
+        lines.append(
+            "overall is ahead of Fable: route non-advisor Opus build workers, "
+            "helpers, and handovers through claude-pick"
+        )
+    if pace.fable_lagging:
+        lines.append(
+            "Fable is lagging its weekly pace: consider one bounded Fable "
+            "judgment pass on ready work"
+        )
+    return lines
+
+
+def _planned_claude_main_pace(state_dir: Path, now: int) -> ClaudeMainPace:
+    """Read the pace for ``--plan``; a reader bug must not hide the rows."""
+    try:
+        return read_claude_main_pace(state_dir, now)
+    except Exception:  # noqa: BLE001 - pace is additive; providers still print
+        return ClaudeMainPace(None, None)
+
+
+def _claude_main_pace_payload(state_dir: Path, now: int) -> dict:
+    pace = _planned_claude_main_pace(state_dir, now)
+    return {
+        "overall": _pace_reading_to_dict(pace.overall),
+        "fable": _pace_reading_to_dict(pace.fable),
+        "overall_ahead_of_fable": pace.overall_ahead_of_fable,
+        "fable_lagging": pace.fable_lagging,
+    }
+
+
 def usage_plan_state(row: UsageRow, now: int) -> str:
     """Classify a quota row for read-only capacity planning."""
     window = row.window
@@ -2385,6 +2678,7 @@ def usage_command(argv: list[str], now: int | None = None) -> int:
         payload = {"providers": providers}
         if args.plan:
             payload["recommendation"] = _usage_recommendation(rows, now)
+            payload["claude_main_pace"] = _claude_main_pace_payload(state_dir, now)
         print(json.dumps(payload, indent=2))
     else:
         for row in rows:
@@ -2402,6 +2696,10 @@ def usage_command(argv: list[str], now: int | None = None) -> int:
                     line += f" ({row.error})"
             print(line)
         if args.plan:
+            for line in _claude_main_pace_lines(
+                _planned_claude_main_pace(state_dir, now)
+            ):
+                print(line)
             print(_usage_recommendation(rows, now))
     if all(row.window is None for row in rows):
         return 1

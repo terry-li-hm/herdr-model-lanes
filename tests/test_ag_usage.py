@@ -2,8 +2,11 @@ import contextlib
 import io
 import json
 import os
+import shutil
+import signal
 import tempfile
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import herdr_model_lanes as quota
@@ -45,7 +48,9 @@ def fake_refresh(usage, error=None, stale=False, calls=None, commands=None):
     return _run
 
 
-class UsageCommandTests(unittest.TestCase):
+class HermeticUsageTests(unittest.TestCase):
+    """Shared hermetic fixture: temp state dir, every provider reader stubbed."""
+
     def setUp(self) -> None:
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
@@ -120,6 +125,8 @@ class UsageCommandTests(unittest.TestCase):
             code = quota.ag_command(["usage", *argv], now=NOW)
         return code, stdout.getvalue()
 
+
+class UsageCommandTests(HermeticUsageTests):
     def test_plain_output_prints_one_row_per_provider(self) -> None:
         for name, usage in (
             ("codex", CODEX_OK),
@@ -460,6 +467,701 @@ class UsageCommandTests(unittest.TestCase):
         self.assertEqual(code, 0)
         self.assertIn("--classified", stdout.getvalue())
         self.assertIn("ag usage", stdout.getvalue())
+
+
+MAIN_PROFILE = ".claude-account6"
+WEEK = quota.ROUTE_WINDOW_SECONDS
+# Observed at NOW with half a week left: an exactly representable 50.0 percent.
+HALF_WEEK_RESET = NOW + WEEK // 2
+# A JSON integer too large for a float (float() raises OverflowError).
+OVERSIZED_INT = int("1" * 401)
+
+
+def pace_cache(utilization, observed_at, resets_at):
+    return {"utilization": utilization, "resets_at": resets_at}
+
+
+class ClaudeMainPaceTests(HermeticUsageTests):
+    """``--plan`` adds the main Claude account's weekly pace, read-only."""
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.state = Path(self.tmp.name)
+        self.profile = self.state / "profiles" / MAIN_PROFILE
+
+    def seed(
+        self,
+        *,
+        overall=None,
+        fable=None,
+        observed_at=NOW,
+        resets_at=None,
+        profile_dir=None,
+        scope="Fable",
+        raw_overall=None,
+        raw_fable=None,
+        clear=False,
+    ) -> Path:
+        """Write native-shaped caches; ``None`` leaves a side unwritten."""
+        if resets_at is None:
+            resets_at = observed_at + WEEK // 2
+        target = self.profile if profile_dir is None else profile_dir
+        target.mkdir(parents=True, exist_ok=True)
+        statusline = target / "claude-statusline.json"
+        scoped = target / "claude-scoped-limit.json"
+        if clear:
+            for path in (statusline, scoped):
+                path.unlink(missing_ok=True)
+        if raw_overall is not None:
+            self.write_json(statusline, raw_overall)
+        elif overall is not None:
+            self.write_json(
+                statusline,
+                {
+                    "captured_at": observed_at,
+                    "seven_day": pace_cache(overall, observed_at, resets_at),
+                },
+            )
+        if raw_fable is not None:
+            self.write_json(scoped, raw_fable)
+        elif fable is not None:
+            self.write_json(
+                scoped,
+                {
+                    "scope": scope,
+                    "fetched_at": observed_at,
+                    "utilization": fable,
+                    "resets_at": resets_at,
+                },
+            )
+        return target
+
+    @staticmethod
+    def write_json(path: Path, payload) -> None:
+        path.write_text(json.dumps(payload), encoding="utf-8")
+
+    def run_plan(self, *argv):
+        code, out = self.run_usage(["--plan", *argv])
+        self.assertEqual(code, 0)
+        return out
+
+    def pace_json(self, *argv) -> dict:
+        return json.loads(self.run_plan("--json", *argv))["claude_main_pace"]
+
+    def assert_pace_line(self, out: str, overall: str, fable: str) -> None:
+        self.assertIn(f"Main Claude weekly pace: overall {overall}; Fable {fable}", out)
+
+    # -- valid readings -------------------------------------------------
+
+    def test_both_caches_valid_text_and_json(self) -> None:
+        self.seed(overall=60, fable=30)
+
+        out = self.run_plan()
+
+        self.assert_pace_line(
+            out, "60% used, pace +10.0 pts", "30% used, pace -20.0 pts"
+        )
+        self.assertIn(
+            "overall is ahead of Fable: route non-advisor Opus build workers, "
+            "helpers, and handovers through claude-pick",
+            out,
+        )
+        self.assertIn(
+            "Fable is lagging its weekly pace: consider one bounded Fable "
+            "judgment pass on ready work",
+            out,
+        )
+        # Pace lines sit between the provider rows and the old recommendation.
+        self.assertLess(
+            out.index("Cursor monthly (Cu)"), out.index("Main Claude weekly")
+        )
+        self.assertLess(out.index("Main Claude weekly"), out.index("judgment pass"))
+        self.assertTrue(
+            out.rstrip().endswith(
+                "surplus Codex weekly (Cx): pull forward at most one ready, "
+                "verifiable task; stop after one accepted artifact"
+            )
+        )
+        self.assertNotIn("free", out.lower())
+
+        pace = self.pace_json()
+
+        self.assertEqual(
+            set(pace), {"overall", "fable", "overall_ahead_of_fable", "fable_lagging"}
+        )
+        self.assertEqual(
+            pace["overall"],
+            {
+                "utilization": 60.0,
+                "elapsed_percent": 50.0,
+                "pace_points": 10.0,
+                "observed_at": NOW,
+                "resets_at": HALF_WEEK_RESET,
+            },
+        )
+        self.assertEqual(pace["fable"]["pace_points"], -20.0)
+        self.assertIs(pace["overall_ahead_of_fable"], True)
+        self.assertIs(pace["fable_lagging"], True)
+
+    def test_elapsed_percent_is_measured_at_observation_not_now(self) -> None:
+        # Observed an hour ago with exactly half the week elapsed then. Measuring
+        # at ``now`` instead would give 50.0 + 3600 / WEEK * 100 percent.
+        observed = NOW - 3_600
+        self.seed(
+            overall=50,
+            fable=50,
+            observed_at=observed,
+            resets_at=observed + WEEK // 2,
+        )
+
+        pace = self.pace_json()
+
+        self.assertEqual(pace["overall"]["elapsed_percent"], 50.0)
+        self.assertEqual(pace["overall"]["pace_points"], 0.0)
+        self.assertEqual(pace["fable"]["pace_points"], 0.0)
+        self.assertIs(pace["overall_ahead_of_fable"], False)
+        self.assertIs(pace["fable_lagging"], False)
+
+    def test_each_side_is_independently_useful(self) -> None:
+        self.seed(overall=40)
+
+        self.assert_pace_line(self.run_plan(), "40% used, pace -10.0 pts", "n/a")
+        pace = self.pace_json()
+        self.assertIsNotNone(pace["overall"])
+        self.assertIsNone(pace["fable"])
+        self.assertIsNone(pace["overall_ahead_of_fable"])
+        self.assertIsNone(pace["fable_lagging"])
+
+        self.seed(fable=20, clear=True)
+
+        self.assert_pace_line(self.run_plan(), "n/a", "20% used, pace -30.0 pts")
+        out = self.run_plan()
+        self.assertIn("Fable is lagging its weekly pace", out)
+        self.assertNotIn("ahead of Fable", out)
+        pace = self.pace_json()
+        self.assertIsNone(pace["overall"])
+        self.assertIs(pace["fable_lagging"], True)
+        self.assertIsNone(pace["overall_ahead_of_fable"])
+
+    def test_equal_utilization_is_not_ahead(self) -> None:
+        self.seed(overall=50, fable=50)
+
+        out = self.run_plan()
+
+        self.assert_pace_line(out, "50% used, pace +0.0 pts", "50% used, pace +0.0 pts")
+        self.assertNotIn("ahead of Fable", out)
+        self.assertNotIn("lagging", out)
+        self.assertIs(self.pace_json()["overall_ahead_of_fable"], False)
+
+    def test_exact_lag_threshold_is_not_lagging(self) -> None:
+        self.seed(overall=60, fable=35)
+
+        self.assertEqual(self.pace_json()["fable"]["pace_points"], -15.0)
+        self.assertIs(self.pace_json()["fable_lagging"], False)
+        self.assertNotIn("lagging", self.run_plan())
+
+        self.seed(overall=60, fable=35.0 - 1e-9)
+
+        self.assertIs(self.pace_json()["fable_lagging"], True)
+        self.assertIn("Fable is lagging", self.run_plan())
+
+    def test_reset_mismatch_keeps_both_sides_but_no_comparison(self) -> None:
+        self.seed(overall=60, fable=30, resets_at=NOW + WEEK // 2)
+        self.seed(
+            raw_fable={
+                "scope": "Fable",
+                "fetched_at": NOW - 60,
+                "utilization": 30,
+                "resets_at": NOW + WEEK // 2 + 1,
+            }
+        )
+
+        pace = self.pace_json()
+
+        self.assertIsNotNone(pace["overall"])
+        self.assertIsNotNone(pace["fable"])
+        self.assertIsNone(pace["overall_ahead_of_fable"])
+        self.assertIs(pace["fable_lagging"], True)
+        out = self.run_plan()
+        self.assertIn("Main Claude weekly pace:", out)
+        self.assertNotIn("ahead of Fable", out)
+
+    def test_raw_values_drive_flags_without_rounding(self) -> None:
+        # 35.0000001 prints as 35% but is strictly above the threshold.
+        self.seed(overall=61, fable=35.0000001)
+
+        out = self.run_plan()
+
+        self.assertIn("Fable 35% used, pace -15.0 pts", out)
+        self.assertIs(self.pace_json()["fable_lagging"], False)
+
+    # -- profile binding --------------------------------------------------
+
+    def test_ignores_caller_profile_env_and_root_caches(self) -> None:
+        self.seed(overall=60, fable=30)
+        self.seed(overall=99, fable=99, profile_dir=self.state)
+        other = self.seed(
+            overall=11,
+            fable=11,
+            profile_dir=self.state / "profiles" / ".claude-account3",
+        )
+        self.assertIsNotNone(other)
+
+        with mock.patch.dict(
+            os.environ, {"CLAUDE_CONFIG_DIR": "/elsewhere/.claude-account3"}
+        ):
+            pace = self.pace_json()
+
+        self.assertEqual(pace["overall"]["utilization"], 60.0)
+        self.assertEqual(pace["fable"]["utilization"], 30.0)
+
+    def test_direct_main_profile_state_dir_is_used(self) -> None:
+        self.seed(overall=60, fable=30)
+        direct = self.profile
+
+        with mock.patch.dict(os.environ, {"HERDR_PLUGIN_STATE_DIR": str(direct)}):
+            pace = self.pace_json()
+
+        self.assertEqual(pace["overall"]["utilization"], 60.0)
+        self.assertIs(pace["fable_lagging"], True)
+
+    def test_other_direct_profile_state_dirs_are_unavailable(self) -> None:
+        self.seed(overall=60, fable=30)
+        self.seed(
+            overall=60,
+            fable=30,
+            profile_dir=self.state / "profiles" / ".claude-account3",
+        )
+        self.seed(overall=60, fable=30, profile_dir=self.state / "profile-abc123")
+
+        for direct in (
+            self.state / "profiles" / ".claude-account3",
+            self.state / "profile-abc123",
+            self.state / "profiles",
+        ):
+            with (
+                self.subTest(direct=direct),
+                mock.patch.dict(os.environ, {"HERDR_PLUGIN_STATE_DIR": str(direct)}),
+            ):
+                pace = self.pace_json()
+
+                self.assertIsNone(pace["overall"])
+                self.assertIsNone(pace["fable"])
+                self.assert_pace_line(self.run_plan(), "n/a", "n/a")
+
+    def test_no_fallback_when_profile_dir_missing(self) -> None:
+        self.seed(overall=60, fable=30, profile_dir=self.state)
+
+        pace = self.pace_json()
+
+        self.assertEqual(
+            pace,
+            {
+                "overall": None,
+                "fable": None,
+                "overall_ahead_of_fable": None,
+                "fable_lagging": None,
+            },
+        )
+        self.assert_pace_line(self.run_plan(), "n/a", "n/a")
+
+    def test_symlinked_profiles_profile_and_cache_entries_are_refused(self) -> None:
+        other = self.state / "elsewhere" / MAIN_PROFILE
+        statusline = self.profile / "claude-statusline.json"
+        scoped = self.profile / "claude-scoped-limit.json"
+        variants = {
+            "profiles_dir": (False, False),
+            "profile_dir": (False, False),
+            "statusline_file": (False, True),
+            "scoped_file": (True, False),
+        }
+        for label, (expect_overall, expect_fable) in variants.items():
+            with self.subTest(label=label):
+                shutil.rmtree(self.state)
+                self.state.mkdir()
+                # A decoy holding valid caches behind the planted link, plus
+                # root-level caches that must never serve as a fallback.
+                self.seed(overall=60, fable=30, profile_dir=other)
+                self.seed(overall=60, fable=30, profile_dir=self.state)
+                if label == "profiles_dir":
+                    os.symlink(self.state / "elsewhere", self.state / "profiles")
+                elif label == "profile_dir":
+                    self.profile.parent.mkdir()
+                    os.symlink(other, self.profile)
+                else:
+                    self.seed(fable=30) if label == "statusline_file" else self.seed(
+                        overall=60
+                    )
+                    target = statusline if label == "statusline_file" else scoped
+                    target.unlink(missing_ok=True)
+                    os.symlink(other / target.name, target)
+
+                pace = self.pace_json()
+
+                self.assertEqual(pace["overall"] is not None, expect_overall, label)
+                self.assertEqual(pace["fable"] is not None, expect_fable, label)
+                self.assertIsNone(pace["overall_ahead_of_fable"], label)
+
+    def test_symlinked_direct_main_profile_state_dir_is_refused(self) -> None:
+        self.seed(overall=60, fable=30)
+        link = self.state / "link"
+        os.symlink(self.state / "profiles", link)
+
+        with mock.patch.dict(
+            os.environ, {"HERDR_PLUGIN_STATE_DIR": str(link / MAIN_PROFILE)}
+        ):
+            pace = self.pace_json()
+
+        self.assertIsNone(pace["overall"])
+
+    def test_nonregular_cache_files_are_refused_without_hanging(self) -> None:
+        self.seed(overall=60, fable=30)
+        os.unlink(self.profile / "claude-statusline.json")
+        os.mkfifo(self.profile / "claude-statusline.json")
+        signal.alarm(5)
+        self.addCleanup(signal.alarm, 0)
+
+        pace = self.pace_json()
+
+        signal.alarm(0)
+        self.assertIsNone(pace["overall"])
+        self.assertIsNotNone(pace["fable"])
+
+    # -- validation --------------------------------------------------------
+
+    def invalid_overall_documents(self) -> dict:
+        valid = pace_cache(60, NOW - 60, HALF_WEEK_RESET)
+        cases: dict = {
+            "not_json": b"{not json",
+            "invalid_utf8": b"\xff\xfe\x00",
+            "not_object": b"[]",
+            "no_captured_at": {"seven_day": valid},
+            "no_seven_day": {"captured_at": NOW - 60},
+            "seven_day_not_object": {"captured_at": NOW - 60, "seven_day": 60},
+            "no_utilization": {
+                "captured_at": NOW - 60,
+                "seven_day": {"resets_at": HALF_WEEK_RESET},
+            },
+            "no_resets": {"captured_at": NOW - 60, "seven_day": {"utilization": 60}},
+            "bool_utilization": {
+                "captured_at": NOW - 60,
+                "seven_day": pace_cache(True, NOW - 60, HALF_WEEK_RESET),
+            },
+            "bool_captured_at": {"captured_at": True, "seven_day": valid},
+            "bool_resets": {
+                "captured_at": NOW - 60,
+                "seven_day": pace_cache(60, NOW - 60, True),
+            },
+            "string_utilization": {
+                "captured_at": NOW - 60,
+                "seven_day": pace_cache("60", NOW - 60, HALF_WEEK_RESET),
+            },
+            "none_utilization": {
+                "captured_at": NOW - 60,
+                "seven_day": pace_cache(None, NOW - 60, HALF_WEEK_RESET),
+            },
+            "fractional_captured_at": {"captured_at": NOW - 60.5, "seven_day": valid},
+        }
+        for value in (float("nan"), float("inf"), float("-inf"), -0.5, 100.5):
+            cases[f"utilization_{value}"] = {
+                "captured_at": NOW - 60,
+                "seven_day": pace_cache(value, NOW - 60, HALF_WEEK_RESET),
+            }
+        for value in (float("nan"), float("inf"), float("-inf"), 0, -1):
+            cases[f"captured_at_{value}"] = {"captured_at": value, "seven_day": valid}
+        for value in (float("nan"), float("inf"), float("-inf"), 0, -1, 1.5):
+            cases[f"resets_{value}"] = {
+                "captured_at": NOW - 60,
+                "seven_day": pace_cache(60, NOW - 60, value),
+            }
+        stale = NOW - quota.CLAUDE_PACE_MAX_AGE_SECS - 1
+        cases["stale"] = {
+            "captured_at": stale,
+            "seven_day": pace_cache(60, stale, stale + 3 * 86_400),
+        }
+        too_far_ahead = NOW + quota.CLAUDE_PACE_MAX_AHEAD_SECS + 1
+        cases["future_beyond_tolerance"] = {
+            "captured_at": too_far_ahead,
+            "seven_day": pace_cache(60, too_far_ahead, too_far_ahead + 3 * 86_400),
+        }
+        cases["reset_already_passed"] = {
+            "captured_at": NOW - 60,
+            "seven_day": pace_cache(60, NOW - 60, NOW),
+        }
+        cases["reset_before_observation"] = {
+            "captured_at": NOW - 60,
+            "seven_day": pace_cache(60, NOW - 60, NOW - 120),
+        }
+        cases["reset_beyond_seven_days"] = {
+            "captured_at": NOW - 60,
+            "seven_day": pace_cache(60, NOW - 60, NOW - 60 + WEEK + 1),
+        }
+        # JSON integers too large for a float: math.isfinite/float() overflow.
+        huge = OVERSIZED_INT
+        for field in ("utilization", "resets_at"):
+            window = pace_cache(60, NOW - 60, HALF_WEEK_RESET)
+            window[field] = huge
+            cases[f"huge_int_{field}"] = {"captured_at": NOW - 60, "seven_day": window}
+        cases["huge_int_captured_at"] = {
+            "captured_at": huge,
+            "seven_day": pace_cache(60, NOW - 60, HALF_WEEK_RESET),
+        }
+        cases["negative_huge_int_captured_at"] = {
+            "captured_at": -huge,
+            "seven_day": pace_cache(60, NOW - 60, HALF_WEEK_RESET),
+        }
+        return cases
+
+    def test_invalid_overall_readings_fail_soft(self) -> None:
+        self.seed(fable=30)
+        for label, document in self.invalid_overall_documents().items():
+            with self.subTest(label=label):
+                if isinstance(document, bytes):
+                    (self.profile / "claude-statusline.json").write_bytes(document)
+                else:
+                    self.write_json(self.profile / "claude-statusline.json", document)
+
+                pace = self.pace_json()
+
+                self.assertIsNone(pace["overall"], label)
+                self.assertIsNone(pace["overall_ahead_of_fable"], label)
+                self.assertEqual(pace["fable"]["utilization"], 30.0, label)
+
+    def test_invalid_fable_readings_fail_soft(self) -> None:
+        self.seed(overall=60)
+        valid = {
+            "scope": "Fable",
+            "fetched_at": NOW - 60,
+            "utilization": 30,
+            "resets_at": HALF_WEEK_RESET,
+        }
+        cases: dict = dict(self.invalid_overall_documents())
+        for document in list(cases.values()):
+            if isinstance(document, dict) and "seven_day" in document:
+                window = document["seven_day"]
+                if isinstance(window, dict):
+                    cases[f"fable_{len(cases)}"] = {
+                        "scope": "Fable",
+                        "fetched_at": document.get("captured_at"),
+                        "utilization": window.get("utilization"),
+                        "resets_at": window.get("resets_at"),
+                    }
+        cases["wrong_scope"] = {**valid, "scope": "Sonnet"}
+        cases["scope_missing"] = {k: v for k, v in valid.items() if k != "scope"}
+        cases["scope_bool"] = {**valid, "scope": True}
+        cases["bool_utilization"] = {**valid, "utilization": False}
+        cases["inf_utilization"] = {**valid, "utilization": float("inf")}
+        cases["neg_inf_utilization"] = {**valid, "utilization": float("-inf")}
+        cases["nan_utilization"] = {**valid, "utilization": float("nan")}
+        cases["over_100"] = {**valid, "utilization": 100.5}
+        cases["negative"] = {**valid, "utilization": -1}
+        cases["bool_fetched_at"] = {**valid, "fetched_at": True}
+        cases["stale"] = {
+            **valid,
+            "fetched_at": NOW - quota.CLAUDE_PACE_MAX_AGE_SECS - 1,
+        }
+        for field in ("utilization", "fetched_at", "resets_at"):
+            cases[f"huge_int_{field}"] = {**valid, field: OVERSIZED_INT}
+        cases["negative_huge_int_fetched_at"] = {
+            **valid,
+            "fetched_at": -OVERSIZED_INT,
+        }
+        cases["future"] = {
+            **valid,
+            "fetched_at": NOW + quota.CLAUDE_PACE_MAX_AHEAD_SECS + 1,
+        }
+        cases["reset_passed"] = {**valid, "resets_at": NOW - 1}
+        cases["reset_before_observation"] = {**valid, "resets_at": NOW - 120}
+        for label, document in cases.items():
+            with self.subTest(label=label):
+                if isinstance(document, bytes):
+                    (self.profile / "claude-scoped-limit.json").write_bytes(document)
+                else:
+                    self.write_json(self.profile / "claude-scoped-limit.json", document)
+
+                pace = self.pace_json()
+
+                self.assertIsNone(pace["fable"], label)
+                self.assertIsNone(pace["overall_ahead_of_fable"], label)
+                self.assertIsNone(pace["fable_lagging"], label)
+                self.assertEqual(pace["overall"]["utilization"], 60.0, label)
+
+    def test_oversized_integers_in_either_native_reader_never_stop_the_planner(
+        self,
+    ) -> None:
+        """401-digit JSON ints overflow float(); each reader must fail soft."""
+        huge = OVERSIZED_INT
+        statusline_valid = {
+            "captured_at": NOW,
+            "seven_day": pace_cache(60, NOW, HALF_WEEK_RESET),
+        }
+        scoped_valid = {
+            "scope": "Fable",
+            "fetched_at": NOW,
+            "utilization": 30,
+            "resets_at": HALF_WEEK_RESET,
+        }
+        statusline_cases = {
+            "utilization": {
+                **statusline_valid,
+                "seven_day": pace_cache(huge, NOW, HALF_WEEK_RESET),
+            },
+            "captured_at": {**statusline_valid, "captured_at": huge},
+            "resets_at": {
+                **statusline_valid,
+                "seven_day": pace_cache(60, NOW, huge),
+            },
+        }
+        scoped_cases = {
+            "utilization": {**scoped_valid, "utilization": huge},
+            "fetched_at": {**scoped_valid, "fetched_at": huge},
+            "resets_at": {**scoped_valid, "resets_at": huge},
+        }
+        for label, document in statusline_cases.items():
+            with self.subTest(reader="statusline", field=label):
+                self.seed(overall=60, fable=30, clear=True)
+                self.write_json(self.profile / "claude-statusline.json", document)
+
+                out = self.run_plan()
+                pace = json.loads(self.run_plan("--json"))["claude_main_pace"]
+
+                self.assertIn("Codex weekly (Cx) 75%", out)
+                self.assertIn("Claude weekly (Cl) 91%", out)
+                self.assert_pace_line(out, "n/a", "30% used, pace -20.0 pts")
+                self.assertTrue(
+                    out.rstrip().endswith("stop after one accepted artifact")
+                )
+                self.assertIsNone(pace["overall"])
+                self.assertEqual(pace["fable"]["utilization"], 30.0)
+                self.assertIsNone(pace["overall_ahead_of_fable"])
+                self.assertIs(pace["fable_lagging"], True)
+
+        for label, document in scoped_cases.items():
+            with self.subTest(reader="scoped", field=label):
+                self.seed(overall=60, fable=30, clear=True)
+                self.write_json(self.profile / "claude-scoped-limit.json", document)
+
+                out = self.run_plan()
+                pace = json.loads(self.run_plan("--json"))["claude_main_pace"]
+
+                self.assertIn("Codex weekly (Cx) 75%", out)
+                self.assertIn("Claude weekly (Cl) 91%", out)
+                self.assert_pace_line(out, "60% used, pace +10.0 pts", "n/a")
+                self.assertIsNone(pace["fable"])
+                self.assertEqual(pace["overall"]["utilization"], 60.0)
+                self.assertIsNone(pace["overall_ahead_of_fable"])
+                self.assertIsNone(pace["fable_lagging"])
+
+    def test_pace_reader_exception_keeps_rows_recommendation_and_exit_code(
+        self,
+    ) -> None:
+        self.seed(overall=60, fable=30)
+        boom = mock.patch.object(
+            quota, "read_claude_main_pace", side_effect=RuntimeError("reader bug")
+        )
+        boom.start()
+        self.addCleanup(boom.stop)
+
+        code, out = self.run_usage(["--plan"])
+        _, encoded = self.run_usage(["--plan", "--json"])
+
+        self.assertEqual(code, 0)
+        self.assertIn("Codex weekly (Cx) 75%", out)
+        self.assert_pace_line(out, "n/a", "n/a")
+        self.assertTrue(out.rstrip().endswith("stop after one accepted artifact"))
+        self.assertEqual(
+            json.loads(encoded)["claude_main_pace"],
+            {
+                "overall": None,
+                "fable": None,
+                "overall_ahead_of_fable": None,
+                "fable_lagging": None,
+            },
+        )
+
+    def test_boundaries_are_accepted(self) -> None:
+        edge = NOW - quota.CLAUDE_PACE_MAX_AGE_SECS
+        ahead = NOW + quota.CLAUDE_PACE_MAX_AHEAD_SECS
+        self.seed(overall=0, fable=100.0, observed_at=edge, resets_at=edge + WEEK)
+        pace = self.pace_json()
+        self.assertEqual(pace["overall"]["utilization"], 0.0)
+        self.assertEqual(pace["fable"]["utilization"], 100.0)
+
+        self.seed(overall=100, fable=0, observed_at=ahead, resets_at=ahead + WEEK)
+        pace = self.pace_json()
+        self.assertIsNotNone(pace["overall"])
+        self.assertIsNotNone(pace["fable"])
+        self.assertEqual(pace["overall"]["elapsed_percent"], 0.0)
+
+    def test_oversized_cache_is_refused(self) -> None:
+        self.seed(overall=60, fable=30)
+        path = self.profile / "claude-statusline.json"
+        padding = "x" * quota.CLAUDE_PACE_CACHE_MAX_BYTES
+        self.write_json(
+            path,
+            {
+                "captured_at": NOW - 60,
+                "seven_day": {"utilization": 60, "resets_at": HALF_WEEK_RESET},
+                "pad": padding,
+            },
+        )
+        self.assertGreater(path.stat().st_size, quota.CLAUDE_PACE_CACHE_MAX_BYTES)
+        self.assertIsNone(self.pace_json()["overall"])
+
+        self.write_json(
+            path,
+            {
+                "captured_at": NOW - 60,
+                "seven_day": {"utilization": 60, "resets_at": HALF_WEEK_RESET},
+            },
+        )
+        self.assertIsNotNone(self.pace_json()["overall"])
+
+    # -- preserved semantics -------------------------------------------------
+
+    def test_non_plan_output_has_no_pace(self) -> None:
+        self.seed(overall=60, fable=30)
+
+        _, plain = self.run_usage([])
+        _, encoded = self.run_usage(["--json"])
+        _, refreshed = self.run_usage(["--refresh", "--json"])
+
+        self.assertNotIn("Main Claude", plain)
+        self.assertNotIn("claude_main_pace", encoded)
+        self.assertNotIn("claude_main_pace", refreshed)
+        self.assertNotIn("state", json.loads(encoded)["providers"]["codex"])
+
+    def test_pace_does_not_change_exit_codes_or_provider_rows(self) -> None:
+        self.seed(overall=60, fable=30)
+        for name in self.refresh_mocks:
+            self.stub_refresh(name, None, error=f"{name} unavailable")
+
+        code, out = self.run_usage(["--plan"])
+
+        self.assertEqual(code, 1)
+        self.assertIn("Claude weekly (Cl) n/a [unknown] (claude unavailable)", out)
+        self.assertIn("Main Claude weekly pace: overall 60% used", out)
+        self.assertTrue(
+            out.rstrip().endswith(
+                "quota state unavailable; do not make a quota-driven decision"
+            )
+        )
+
+    def test_pace_reading_never_refreshes_or_queries(self) -> None:
+        self.seed(overall=60, fable=30)
+
+        with (
+            mock.patch.object(
+                quota, "query_claude", side_effect=AssertionError("network reached")
+            ),
+            mock.patch.object(
+                quota, "refresh", side_effect=AssertionError("refresh reached")
+            ),
+        ):
+            self.run_usage(["--plan"])
+            self.run_usage(["--plan", "--refresh"])
+
+        self.assertEqual(self.calls["codex"], [False, True])
 
 
 if __name__ == "__main__":
