@@ -636,9 +636,7 @@ class CollectorMainTests(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         cached = json.loads(self.cache.read_text())
-        self.assertEqual(
-            set(cached), {"third_party", "fetched_at", "bucket_resets"}
-        )
+        self.assertEqual(set(cached), {"third_party", "fetched_at", "bucket_resets"})
         self.assertEqual(cached["third_party"]["remaining_percent"], 78)
         self.assertEqual(cached["third_party"]["window_seconds"], 604_800)
         self.assertEqual(
@@ -973,16 +971,12 @@ class StaleResetRollbackTests(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         cached = json.loads(self.cache.read_text())
-        self.assertEqual(
-            set(cached), {"gemini", "fetched_at", "bucket_resets"}
-        )
+        self.assertEqual(set(cached), {"gemini", "fetched_at", "bucket_resets"})
         self.assertEqual(cached["gemini"]["remaining_percent"], 95)
         self.assertEqual(cached["gemini"]["window_seconds"], 18_000)
         self.assertGreaterEqual(cached["gemini"]["resets_at"], five_reset)
         self.assertGreaterEqual(cached["fetched_at"], now)
-        self.assertEqual(
-            set(cached["bucket_resets"]), {"gemini-weekly", "gemini-5h"}
-        )
+        self.assertEqual(set(cached["bucket_resets"]), {"gemini-weekly", "gemini-5h"})
 
     def test_forward_reset_persists_normally(self) -> None:
         now = int(time.time())
@@ -1102,9 +1096,7 @@ class StaleResetRollbackTests(unittest.TestCase):
 
                 self.assertEqual(rc, 0)
                 cached = json.loads(self.cache.read_text())
-                self.assertEqual(
-                    set(cached), {"gemini", "fetched_at", "bucket_resets"}
-                )
+                self.assertEqual(set(cached), {"gemini", "fetched_at", "bucket_resets"})
                 self.assertEqual(cached["gemini"]["remaining_percent"], 39)
 
     def test_gemini_only_payload_preserves_cached_third_party(self) -> None:
