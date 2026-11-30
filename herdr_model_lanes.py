@@ -65,6 +65,9 @@ CODEX_CACHE_FILENAME = "codex-quota.json"
 CLAUDE_CACHE_FILENAME = "claude-quota.json"
 CLAUDE_MAIN_PROFILE_DIRNAME = ".claude-account6"
 CLAUDE_MAIN_PROFILES_DIRNAME = "profiles"
+CLAUDE_SECONDARY_PROFILES = (".claude-account2", ".claude-account5")
+CLAUDE_SECONDARY_EXHAUSTED_UTILIZATION = 98.0
+CLAUDE_PICK_CACHE_FILENAME = "claude-pick-cache.json"
 CLAUDE_STATUSLINE_CACHE_FILENAME = "claude-statusline.json"
 CLAUDE_SCOPED_CACHE_FILENAME = "claude-scoped-limit.json"
 CLAUDE_PACE_CACHE_MAX_BYTES = 64 * 1024
@@ -2509,6 +2512,74 @@ def read_claude_main_pace(state_dir: Path, now: int) -> ClaudeMainPace:
     return ClaudeMainPace(overall, fable)
 
 
+def _live_claude_window_utilization(window: object, now: int) -> float | None:
+    if not isinstance(window, dict):
+        return None
+    raw_utilization = window.get("utilization")
+    if not _is_pace_number(raw_utilization):
+        return None
+    utilization = _pace_float(raw_utilization)
+    resets_at = _pace_epoch(window.get("resets_at"))
+    if (
+        utilization is None
+        or not 0.0 <= utilization <= 100.0
+        or resets_at is None
+        or resets_at <= now
+    ):
+        return None
+    return utilization
+
+
+def _secondary_claude_observation(path: Path, now: int) -> tuple[int, float] | None:
+    document = _load_pace_document(path)
+    if not isinstance(document, dict):
+        return None
+    captured_at = _pace_epoch(document.get("captured_at"))
+    if captured_at is None or captured_at > now + CLAUDE_PACE_MAX_AHEAD_SECS:
+        return None
+    weekly = _live_claude_window_utilization(document.get("seven_day"), now)
+    if weekly is None:
+        return None
+    five_hour = _live_claude_window_utilization(document.get("five_hour"), now)
+    return captured_at, max(weekly, five_hour or 0.0)
+
+
+def _secondary_claude_profile_exhausted(profile_dir: Path, now: int) -> bool:
+    if not stat.S_ISDIR(profile_dir.lstat().st_mode):
+        return False
+    newest: tuple[int, float] | None = None
+    for filename in (CLAUDE_PICK_CACHE_FILENAME, CLAUDE_STATUSLINE_CACHE_FILENAME):
+        observation = _secondary_claude_observation(profile_dir / filename, now)
+        if observation is not None and (newest is None or observation[0] > newest[0]):
+            newest = observation
+    return newest is not None and newest[1] >= CLAUDE_SECONDARY_EXHAUSTED_UTILIZATION
+
+
+def all_secondary_claude_exhausted(state_dir: Path, now: int) -> bool:
+    """Prove exhaustion from each secondary account's newest live cache."""
+    try:
+        base = Path(os.path.normpath(state_dir))
+        if (
+            base.parent.name == CLAUDE_MAIN_PROFILES_DIRNAME
+            and base.name == CLAUDE_MAIN_PROFILE_DIRNAME
+        ):
+            profiles_root = base.parent
+        elif base.name == CLAUDE_MAIN_PROFILES_DIRNAME or base.name.startswith(
+            "profile-"
+        ):
+            return False
+        else:
+            profiles_root = base / CLAUDE_MAIN_PROFILES_DIRNAME
+        if not stat.S_ISDIR(profiles_root.lstat().st_mode):
+            return False
+        return all(
+            _secondary_claude_profile_exhausted(profiles_root / name, now)
+            for name in CLAUDE_SECONDARY_PROFILES
+        )
+    except Exception:  # noqa: BLE001 - unproven exhaustion must not change the plan
+        return False
+
+
 def _pace_reading_to_dict(reading: ClaudePaceReading | None) -> dict | None:
     if reading is None:
         return None
@@ -2531,7 +2602,9 @@ def _format_pace_side(reading: ClaudePaceReading | None) -> str:
     return f"{reading.utilization:.0f}% used, pace {_format_signed(reading.pace_points)} pts"
 
 
-def _claude_main_pace_lines(pace: ClaudeMainPace) -> list[str]:
+def _claude_main_pace_lines(
+    pace: ClaudeMainPace, *, secondary_exhausted: bool = False
+) -> list[str]:
     """Text for ``--plan``: one summary line plus concise flag guidance."""
     summary = (
         "Main Claude weekly pace: "
@@ -2539,12 +2612,18 @@ def _claude_main_pace_lines(pace: ClaudeMainPace) -> list[str]:
         f"Fable {_format_pace_side(pace.fable)}"
     )
     lines = [summary]
-    ahead = pace.overall_ahead_of_fable
-    if ahead:
-        lines.append(
-            "overall is ahead of Fable: route non-advisor Opus build workers, "
-            "helpers, and handovers through claude-pick"
-        )
+    if pace.overall_ahead_of_fable is True:
+        if secondary_exhausted:
+            lines.append(
+                "overall is ahead of Fable, but all secondary Claude accounts are "
+                "exhausted: keep work on main Claude or another admitted provider "
+                "until a secondary reset"
+            )
+        else:
+            lines.append(
+                "overall is ahead of Fable: route non-advisor Opus build workers, "
+                "helpers, and handovers through claude-pick"
+            )
     if pace.fable_lagging:
         lines.append(
             "Fable is lagging its weekly pace: work down ready, verifiable, "
@@ -2698,8 +2777,13 @@ def usage_command(argv: list[str], now: int | None = None) -> int:
                     line += f" ({row.error})"
             print(line)
         if args.plan:
+            pace = _planned_claude_main_pace(state_dir, now)
+            secondary_exhausted = (
+                pace.overall_ahead_of_fable is True
+                and all_secondary_claude_exhausted(state_dir, now)
+            )
             for line in _claude_main_pace_lines(
-                _planned_claude_main_pace(state_dir, now)
+                pace, secondary_exhausted=secondary_exhausted
             ):
                 print(line)
             print(_usage_recommendation(rows, now))

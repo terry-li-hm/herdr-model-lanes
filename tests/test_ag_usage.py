@@ -1218,5 +1218,165 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         self.assertEqual(self.calls["codex"], [False, True])
 
 
+    # -- secondary routing guidance -------------------------------------------
+
+    exhausted_line = (
+        "overall is ahead of Fable, but all secondary Claude accounts are exhausted: "
+        "keep work on main Claude or another admitted provider until a secondary reset"
+    )
+
+    def seed_secondary(
+        self,
+        profile: str,
+        weekly: float,
+        *,
+        filename: str = "claude-pick-cache.json",
+        captured_at: int = NOW,
+        weekly_reset: int = HALF_WEEK_RESET,
+        five_hour: dict | None = None,
+    ) -> Path:
+        directory = self.profile.parent / profile
+        directory.mkdir(parents=True, exist_ok=True)
+        cache = directory / filename
+        self.write_json(
+            cache,
+            {
+                "captured_at": captured_at,
+                "seven_day": {"utilization": weekly, "resets_at": weekly_reset},
+                "five_hour": five_hour,
+            },
+        )
+        return cache
+
+    def assert_secondary_routing(self, *, exhausted: bool) -> None:
+        out = self.run_plan()
+        if exhausted:
+            self.assertIn(self.exhausted_line, out.splitlines())
+            self.assertNotIn("through claude-pick", out)
+        else:
+            self.assertIn(
+                "overall is ahead of Fable: route non-advisor Opus build workers, "
+                "helpers, and handovers through claude-pick",
+                out.splitlines(),
+            )
+            self.assertNotIn(self.exhausted_line, out)
+        self.assertIn("Fable is lagging its weekly pace", out)
+
+    def test_both_secondaries_exhausted_changes_only_text_guidance(self) -> None:
+        self.seed(overall=60, fable=30)
+        self.seed_secondary(".claude-account2", 100)
+        self.seed_secondary(".claude-account5", 100)
+
+        self.assert_secondary_routing(exhausted=True)
+        pace = self.pace_json()
+        self.assertEqual(
+            set(pace), {"overall", "fable", "overall_ahead_of_fable", "fable_lagging"}
+        )
+        self.assertIs(pace["overall_ahead_of_fable"], True)
+
+    def test_mixed_secondary_sources_and_windows_can_prove_exhaustion(self) -> None:
+        self.seed(overall=60, fable=30)
+        self.seed_secondary(
+            ".claude-account2",
+            40,
+            filename="claude-statusline.json",
+            five_hour={"utilization": 99, "resets_at": NOW + 3_600},
+        )
+        self.seed_secondary(".claude-account5", 100)
+
+        self.assert_secondary_routing(exhausted=True)
+
+    def test_healthy_secondary_preserves_routing(self) -> None:
+        self.seed(overall=60, fable=30)
+        self.seed_secondary(".claude-account2", 100)
+        self.seed_secondary(".claude-account5", 50)
+
+        self.assert_secondary_routing(exhausted=False)
+
+    def test_missing_secondary_preserves_routing(self) -> None:
+        self.seed(overall=60, fable=30)
+        self.seed_secondary(".claude-account2", 100)
+
+        self.assert_secondary_routing(exhausted=False)
+
+    def test_expired_secondary_weekly_window_cannot_prove_exhaustion(self) -> None:
+        self.seed(overall=60, fable=30)
+        self.seed_secondary(".claude-account2", 100)
+        self.seed_secondary(
+            ".claude-account5",
+            100,
+            weekly_reset=NOW,
+            five_hour={"utilization": 100, "resets_at": NOW + 3_600},
+        )
+
+        self.assert_secondary_routing(exhausted=False)
+
+    def test_expired_secondary_five_hour_window_does_not_count(self) -> None:
+        self.seed(overall=60, fable=30)
+        self.seed_secondary(".claude-account2", 100)
+        self.seed_secondary(
+            ".claude-account5", 40, five_hour={"utilization": 100, "resets_at": NOW}
+        )
+
+        self.assert_secondary_routing(exhausted=False)
+
+    def test_newest_live_secondary_cache_overrides_older_exhaustion(self) -> None:
+        self.seed(overall=60, fable=30)
+        self.seed_secondary(".claude-account2", 100)
+        self.seed_secondary(
+            ".claude-account5",
+            100,
+            filename="claude-statusline.json",
+            captured_at=NOW - 60,
+        )
+        self.seed_secondary(".claude-account5", 20)
+
+        self.assert_secondary_routing(exhausted=False)
+
+    def test_direct_main_profile_uses_sibling_caches_at_threshold(self) -> None:
+        self.seed(overall=60, fable=30)
+        self.seed_secondary(".claude-account2", 98, captured_at=NOW - 86_400)
+        self.seed_secondary(".claude-account5", 98)
+        self.seed_secondary(
+            ".claude-account5",
+            20,
+            filename="claude-statusline.json",
+            captured_at=NOW + quota.CLAUDE_PACE_MAX_AHEAD_SECS + 1,
+        )
+
+        with mock.patch.dict(os.environ, {"HERDR_PLUGIN_STATE_DIR": str(self.profile)}):
+            self.assert_secondary_routing(exhausted=True)
+
+    def test_exhausted_secondaries_do_not_add_guidance_when_overall_is_not_ahead(
+        self,
+    ) -> None:
+        self.seed(overall=30, fable=30)
+        self.seed_secondary(".claude-account2", 100)
+        self.seed_secondary(".claude-account5", 100)
+
+        self.assertIs(self.pace_json()["overall_ahead_of_fable"], False)
+        self.assertNotIn("overall is ahead of Fable", self.run_plan())
+
+    def test_symlinked_secondary_profile_cannot_prove_exhaustion(self) -> None:
+        self.seed(overall=60, fable=30)
+        self.seed_secondary(".claude-account2", 100)
+        directory = self.seed_secondary(".claude-account5", 100).parent
+        decoy = directory.rename(self.state / "decoy-profile")
+        directory.symlink_to(decoy, target_is_directory=True)
+
+        self.assertFalse(quota.all_secondary_claude_exhausted(self.state, NOW))
+        self.assert_secondary_routing(exhausted=False)
+
+    def test_symlinked_secondary_cache_cannot_prove_exhaustion(self) -> None:
+        self.seed(overall=60, fable=30)
+        self.seed_secondary(".claude-account2", 100)
+        cache = self.seed_secondary(".claude-account5", 100)
+        decoy = cache.rename(self.state / "decoy.json")
+        cache.symlink_to(decoy)
+
+        self.assertFalse(quota.all_secondary_claude_exhausted(self.state, NOW))
+        self.assert_secondary_routing(exhausted=False)
+
+
 if __name__ == "__main__":
     unittest.main()
