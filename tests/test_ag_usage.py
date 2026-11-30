@@ -1217,6 +1217,186 @@ class ClaudeMainPaceTests(HermeticUsageTests):
 
         self.assertEqual(self.calls["codex"], [False, True])
 
+    # -- Fable anomaly visibility ----------------------------------------------
+
+    @staticmethod
+    def anomaly_snapshot(**overrides):
+        return {
+            "start_ts": NOW - 3 * 3_600 - 15 * 60,
+            "end_ts": NOW - 2 * 3_600 - 15 * 60,
+            "resets_at": HALF_WEEK_RESET,
+            "observed_delta_pct": 12.0,
+            "expected_delta_pct": 0.0,
+            "unexplained_delta_pct": 12.0,
+            "rate_ratio": None,
+            **overrides,
+        }
+
+    def assert_no_fable_anomaly(self) -> None:
+        self.assertNotIn("Fable burn anomaly:", self.run_plan())
+        self.assertNotIn("fable_anomaly", json.loads(self.run_plan("--json")))
+
+    def test_plan_reports_last_anomaly_even_after_a_quiet_interval(self) -> None:
+        self.seed(overall=60, fable=30)
+        snapshot = self.anomaly_snapshot()
+        self.write_json(
+            self.profile / "fable-reconcile.json",
+            {"anomaly": False, "observed_delta_pct": 0.0, "last_anomaly": snapshot},
+        )
+
+        lines = self.run_plan().splitlines()
+        pace_index = next(
+            i
+            for i, line in enumerate(lines)
+            if line.startswith("Main Claude weekly pace:")
+        )
+        self.assertEqual(
+            lines[pace_index + 1],
+            "Fable burn anomaly: +12.0 pts vs 0.0 pts local (+12.0 pts unexplained, 2h15m ago)",
+        )
+        self.assertEqual(
+            sum(line.startswith("Fable burn anomaly:") for line in lines), 1
+        )
+        self.assertTrue(lines[pace_index + 2].startswith("overall is ahead of Fable:"))
+        self.assertTrue(
+            lines[pace_index + 3].startswith("Fable is lagging its weekly pace:")
+        )
+        self.assertTrue(lines[-1].endswith("do not create work for quota alone"))
+
+        payload = json.loads(self.run_plan("--json"))
+        self.assertEqual(
+            payload["fable_anomaly"], {**snapshot, "age_seconds": 2 * 3_600 + 15 * 60}
+        )
+        self.assertEqual(
+            set(payload["claude_main_pace"]),
+            {"overall", "fable", "overall_ahead_of_fable", "fable_lagging"},
+        )
+
+    def test_plan_anomaly_age_and_reset_jitter_boundaries(self) -> None:
+        self.seed(overall=60, fable=30)
+        for age, label in (
+            (-60, "<1m"),
+            (59, "<1m"),
+            (60, "1m"),
+            (7200, "2h"),
+            (86400, "24h"),
+        ):
+            with self.subTest(age=age):
+                self.write_json(
+                    self.profile / "fable-reconcile.json",
+                    {
+                        "last_anomaly": self.anomaly_snapshot(
+                            start_ts=NOW - age - 3600,
+                            end_ts=NOW - age,
+                            resets_at=HALF_WEEK_RESET + 3600,
+                            expected_delta_pct=3,
+                            unexplained_delta_pct=9,
+                            rate_ratio=4,
+                        )
+                    },
+                )
+
+                self.assertIn(f"(+9.0 pts unexplained, {label} ago)", self.run_plan())
+                anomaly = json.loads(self.run_plan("--json"))["fable_anomaly"]
+                self.assertEqual(anomaly["age_seconds"], max(0, age))
+                self.assertEqual(anomaly["rate_ratio"], 4.0)
+
+    def test_plan_anomaly_falls_back_to_legacy_anomalous_document(self) -> None:
+        self.seed(overall=60)
+        path = self.profile / "fable-reconcile.json"
+        legacy = self.anomaly_snapshot(anomaly=True)
+        for document in (legacy, {**legacy, "last_anomaly": None}):
+            with self.subTest(document=document):
+                self.write_json(path, document)
+                self.assertIn("Fable burn anomaly:", self.run_plan())
+                self.assertIn("fable_anomaly", json.loads(self.run_plan("--json")))
+
+        for invalid in ({}, "invalid"):
+            self.write_json(path, {**legacy, "last_anomaly": invalid})
+            self.assert_no_fable_anomaly()
+
+    def test_plan_omits_absent_null_corrupt_and_linked_anomalies(self) -> None:
+        self.seed(overall=60, fable=30)
+        path = self.profile / "fable-reconcile.json"
+        self.assert_no_fable_anomaly()
+
+        self.write_json(path, {"anomaly": False, "last_anomaly": None})
+        self.assert_no_fable_anomaly()
+        path.write_text("{", encoding="utf-8")
+        self.assert_no_fable_anomaly()
+
+        target = path.with_name("other.json")
+        self.write_json(target, {"last_anomaly": self.anomaly_snapshot()})
+        path.unlink()
+        path.symlink_to(target)
+        self.assert_no_fable_anomaly()
+
+    def test_plan_omits_stale_wrong_week_and_invalid_anomalies(self) -> None:
+        self.seed(overall=60, fable=30)
+        path = self.profile / "fable-reconcile.json"
+        cases = (
+            ("too_old", {"start_ts": NOW - 90000, "end_ts": NOW - 86401}),
+            ("too_far_ahead", {"end_ts": NOW + 61}),
+            ("reset_passed", {"resets_at": NOW}),
+            ("wrong_week", {"resets_at": HALF_WEEK_RESET - 3601}),
+            ("epoch_bool", {"start_ts": True}),
+            ("epoch_zero", {"start_ts": 0}),
+            ("epoch_negative", {"start_ts": -1}),
+            ("bad_order", {"start_ts": self.anomaly_snapshot()["end_ts"]}),
+            ("oversized_epoch", {"resets_at": OVERSIZED_INT}),
+            ("delta_nan", {"observed_delta_pct": float("nan")}),
+            ("delta_not_positive", {"observed_delta_pct": 0}),
+            ("delta_oversized", {"expected_delta_pct": OVERSIZED_INT}),
+            ("delta_negative", {"expected_delta_pct": -1}),
+            ("delta_string", {"unexplained_delta_pct": "12"}),
+            ("rate_bool", {"rate_ratio": True}),
+        )
+        for label, overrides in cases:
+            with self.subTest(label=label):
+                self.write_json(
+                    path, {"last_anomaly": self.anomaly_snapshot(**overrides)}
+                )
+                self.assert_no_fable_anomaly()
+                if label == "oversized_epoch":
+                    self.assertIsNone(quota.read_fable_anomaly(self.state, NOW))
+
+    def test_non_plan_output_never_reads_or_reports_fable_anomaly(self) -> None:
+        self.seed(overall=60, fable=30)
+        self.write_json(
+            self.profile / "fable-reconcile.json",
+            {"last_anomaly": self.anomaly_snapshot()},
+        )
+        with mock.patch.object(
+            quota, "read_fable_anomaly", wraps=quota.read_fable_anomaly
+        ) as reader:
+            code, plain = self.run_usage([])
+            json_code, encoded = self.run_usage(["--json"])
+
+        self.assertEqual((code, json_code), (0, 0))
+        reader.assert_not_called()
+        self.assertNotIn("Fable burn anomaly:", plain)
+        self.assertNotIn("fable_anomaly", json.loads(encoded))
+
+    def test_fable_anomaly_reader_exception_keeps_plan_and_exit_code(self) -> None:
+        self.seed(overall=60, fable=30)
+        with mock.patch.object(
+            quota, "read_fable_anomaly", side_effect=RuntimeError("reader bug")
+        ):
+            out = self.run_plan()
+            payload = json.loads(self.run_plan("--json"))
+
+        self.assertIn("Codex weekly (Cx) 75%", out)
+        self.assert_pace_line(
+            out, "60% used, pace +10.0 pts", "30% used, pace -20.0 pts"
+        )
+        self.assertTrue(out.rstrip().endswith("do not create work for quota alone"))
+        self.assertNotIn("Fable burn anomaly:", out)
+        self.assertNotIn("fable_anomaly", payload)
+        self.assertIn("codex", payload["providers"])
+        self.assertEqual(payload["claude_main_pace"]["fable"]["utilization"], 30.0)
+        self.assertTrue(
+            payload["recommendation"].endswith("do not create work for quota alone")
+        )
 
     # -- secondary routing guidance -------------------------------------------
 

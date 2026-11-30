@@ -27,7 +27,7 @@ import time
 import tomllib
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import asdict, dataclass
 from datetime import datetime
 from pathlib import Path
 
@@ -70,6 +70,9 @@ CLAUDE_SECONDARY_EXHAUSTED_UTILIZATION = 98.0
 CLAUDE_PICK_CACHE_FILENAME = "claude-pick-cache.json"
 CLAUDE_STATUSLINE_CACHE_FILENAME = "claude-statusline.json"
 CLAUDE_SCOPED_CACHE_FILENAME = "claude-scoped-limit.json"
+CLAUDE_FABLE_RECONCILE_FILENAME = "fable-reconcile.json"
+CLAUDE_FABLE_ANOMALY_MAX_AGE_SECS = 24 * 3_600
+CLAUDE_FABLE_RESET_TOLERANCE_SECS = 3_600
 CLAUDE_PACE_CACHE_MAX_BYTES = 64 * 1024
 CLAUDE_PACE_MAX_AGE_SECS = 2 * 3_600
 CLAUDE_PACE_MAX_AHEAD_SECS = 60
@@ -150,6 +153,20 @@ class ClaudeMainPace:
         if self.fable is None:
             return None
         return self.fable.pace_points < CLAUDE_PACE_LAG_POINTS
+
+
+@dataclass(frozen=True)
+class FableAnomaly:
+    """A recent reconciliation anomaly for the current Fable reset week."""
+
+    start_ts: int
+    end_ts: int
+    resets_at: int
+    observed_delta_pct: float
+    expected_delta_pct: float
+    unexplained_delta_pct: float
+    rate_ratio: float | None
+    age_seconds: int
 
 
 @dataclass(frozen=True)
@@ -2512,6 +2529,79 @@ def read_claude_main_pace(state_dir: Path, now: int) -> ClaudeMainPace:
     return ClaudeMainPace(overall, fable)
 
 
+def read_fable_anomaly(
+    state_dir: Path, now: int, *, expected_resets_at: int | None = None
+) -> FableAnomaly | None:
+    """Read a recent same-week anomaly without refreshing or changing state."""
+    profile_dir = _claude_main_profile_dir(state_dir)
+    if profile_dir is None:
+        return None
+    document = _load_pace_document(profile_dir / CLAUDE_FABLE_RECONCILE_FILENAME)
+    if not isinstance(document, dict):
+        return None
+    candidate = document.get("last_anomaly")
+    if candidate is None and document.get("anomaly") is True:
+        candidate = document
+    if not isinstance(candidate, dict):
+        return None
+
+    start_ts = _pace_epoch(candidate.get("start_ts"))
+    end_ts = _pace_epoch(candidate.get("end_ts"))
+    resets_at = _pace_epoch(candidate.get("resets_at"))
+    if (
+        start_ts is None
+        or end_ts is None
+        or resets_at is None
+        or start_ts >= end_ts
+        or any(_pace_float(epoch) is None for epoch in (start_ts, end_ts, resets_at))
+    ):
+        return None
+    age = now - end_ts
+    if not -CLAUDE_PACE_MAX_AHEAD_SECS <= age <= CLAUDE_FABLE_ANOMALY_MAX_AGE_SECS:
+        return None
+    if resets_at <= now or (
+        expected_resets_at is not None
+        and abs(resets_at - expected_resets_at) > CLAUDE_FABLE_RESET_TOLERANCE_SECS
+    ):
+        return None
+
+    observed = candidate.get("observed_delta_pct")
+    expected = candidate.get("expected_delta_pct")
+    unexplained = candidate.get("unexplained_delta_pct")
+    ratio = candidate.get("rate_ratio")
+    if not all(_is_pace_number(value) for value in (observed, expected, unexplained)):
+        return None
+    observed, expected, unexplained = map(
+        _pace_float, (observed, expected, unexplained)
+    )
+    if (
+        observed is None
+        or observed <= 0.0
+        or expected is None
+        or expected < 0.0
+        or unexplained is None
+        or unexplained <= 0.0
+    ):
+        return None
+    rate_ratio = None
+    if ratio is not None:
+        if not _is_pace_number(ratio):
+            return None
+        rate_ratio = _pace_float(ratio)
+        if rate_ratio is None:
+            return None
+    return FableAnomaly(
+        start_ts,
+        end_ts,
+        resets_at,
+        observed,
+        expected,
+        unexplained,
+        rate_ratio,
+        max(0, age),
+    )
+
+
 def _live_claude_window_utilization(window: object, now: int) -> float | None:
     if not isinstance(window, dict):
         return None
@@ -2602,8 +2692,18 @@ def _format_pace_side(reading: ClaudePaceReading | None) -> str:
     return f"{reading.utilization:.0f}% used, pace {_format_signed(reading.pace_points)} pts"
 
 
+def _format_anomaly_age(seconds: int) -> str:
+    hours, minutes = divmod(seconds // 60, 60)
+    if not hours:
+        return f"{minutes}m" if minutes else "<1m"
+    return f"{hours}h{minutes}m" if minutes else f"{hours}h"
+
+
 def _claude_main_pace_lines(
-    pace: ClaudeMainPace, *, secondary_exhausted: bool = False
+    pace: ClaudeMainPace,
+    *,
+    secondary_exhausted: bool = False,
+    fable_anomaly: FableAnomaly | None = None,
 ) -> list[str]:
     """Text for ``--plan``: one summary line plus concise flag guidance."""
     summary = (
@@ -2612,6 +2712,13 @@ def _claude_main_pace_lines(
         f"Fable {_format_pace_side(pace.fable)}"
     )
     lines = [summary]
+    if fable_anomaly is not None:
+        lines.append(
+            f"Fable burn anomaly: +{fable_anomaly.observed_delta_pct:.1f} pts vs "
+            f"{fable_anomaly.expected_delta_pct:.1f} pts local "
+            f"({fable_anomaly.unexplained_delta_pct:+.1f} pts unexplained, "
+            f"{_format_anomaly_age(fable_anomaly.age_seconds)} ago)"
+        )
     if pace.overall_ahead_of_fable is True:
         if secondary_exhausted:
             lines.append(
@@ -2640,8 +2747,17 @@ def _planned_claude_main_pace(state_dir: Path, now: int) -> ClaudeMainPace:
         return ClaudeMainPace(None, None)
 
 
-def _claude_main_pace_payload(state_dir: Path, now: int) -> dict:
-    pace = _planned_claude_main_pace(state_dir, now)
+def _planned_fable_anomaly(
+    state_dir: Path, now: int, *, expected_resets_at: int | None = None
+) -> FableAnomaly | None:
+    """Read the anomaly for ``--plan`` without risking the core output."""
+    try:
+        return read_fable_anomaly(state_dir, now, expected_resets_at=expected_resets_at)
+    except Exception:  # noqa: BLE001 - an optional warning must not hide the plan
+        return None
+
+
+def _claude_main_pace_payload(pace: ClaudeMainPace) -> dict:
     return {
         "overall": _pace_reading_to_dict(pace.overall),
         "fable": _pace_reading_to_dict(pace.fable),
@@ -2742,6 +2858,15 @@ def usage_command(argv: list[str], now: int | None = None) -> int:
         print("ag usage: no state dir", file=sys.stderr)
         return 1
     rows = collect_usage(args.refresh, state_dir, now)
+    pace = None
+    fable_anomaly = None
+    if args.plan:
+        pace = _planned_claude_main_pace(state_dir, now)
+        fable_anomaly = _planned_fable_anomaly(
+            state_dir,
+            now,
+            expected_resets_at=pace.fable.resets_at if pace.fable else None,
+        )
     if args.json_mode:
         providers = {}
         for row in rows:
@@ -2757,9 +2882,11 @@ def usage_command(argv: list[str], now: int | None = None) -> int:
                 provider["state"] = usage_plan_state(row, now)
             providers[row.name] = provider
         payload = {"providers": providers}
-        if args.plan:
+        if pace is not None:
             payload["recommendation"] = _usage_recommendation(rows, now)
-            payload["claude_main_pace"] = _claude_main_pace_payload(state_dir, now)
+            payload["claude_main_pace"] = _claude_main_pace_payload(pace)
+        if fable_anomaly is not None:
+            payload["fable_anomaly"] = asdict(fable_anomaly)
         print(json.dumps(payload, indent=2))
     else:
         for row in rows:
@@ -2776,14 +2903,15 @@ def usage_command(argv: list[str], now: int | None = None) -> int:
                 if row.error:
                     line += f" ({row.error})"
             print(line)
-        if args.plan:
-            pace = _planned_claude_main_pace(state_dir, now)
+        if pace is not None:
             secondary_exhausted = (
                 pace.overall_ahead_of_fable is True
                 and all_secondary_claude_exhausted(state_dir, now)
             )
             for line in _claude_main_pace_lines(
-                pace, secondary_exhausted=secondary_exhausted
+                pace,
+                secondary_exhausted=secondary_exhausted,
+                fable_anomaly=fable_anomaly,
             ):
                 print(line)
             print(_usage_recommendation(rows, now))

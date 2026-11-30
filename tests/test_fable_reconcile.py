@@ -307,6 +307,8 @@ class WindowTests(unittest.TestCase):
         scan.assert_called_once_with(projects, START_TS, END_TS)
         self.assertEqual(result["turns"], 2)
         self.assertEqual(result["expected_delta_pct"], expected)
+        self.assertNotIn("resets_at", result)
+        self.assertNotIn("last_anomaly", result)
         return result
 
     def test_both_anomaly_paths_use_inclusive_thresholds(self):
@@ -392,6 +394,117 @@ class RecordTests(unittest.TestCase):
         self.assertEqual(result["observed_delta_pct"], 12.0)
         self.assertEqual(result["expected_delta_pct"], 0.0)
         self.assertTrue(result["anomaly"])
+
+    def test_records_nonrecursive_anomaly_snapshot(self):
+        result = self.record(self.previous, self.current)
+
+        self.assertEqual(result["resets_at"], self.current["resets_at"])
+        self.assertEqual(
+            result["last_anomaly"],
+            {
+                "start_ts": START_TS,
+                "end_ts": END_TS,
+                "resets_at": self.current["resets_at"],
+                "previous_utilization": 4.0,
+                "current_utilization": 16.0,
+                "observed_delta_pct": 12.0,
+                "expected_delta_pct": 0.0,
+                "unexplained_delta_pct": 12.0,
+                "rate_ratio": None,
+                "summary": result["summary"],
+            },
+        )
+
+    def test_quiet_interval_preserves_last_anomaly_at_reset_jitter_boundary(self):
+        spike = self.record(self.previous, self.current)
+        for jitter in (0, HOUR, -HOUR):
+            with self.subTest(jitter=jitter):
+                reset = self.current["resets_at"] + jitter
+                quiet = self.record(
+                    {**self.current, "fetched_at": END_TS},
+                    {**self.current, "resets_at": reset},
+                    END_TS + HOUR,
+                )
+
+                self.assertEqual(quiet["observed_delta_pct"], 0.0)
+                self.assertIs(quiet["anomaly"], False)
+                self.assertEqual(quiet["start_ts"], END_TS)
+                self.assertEqual(quiet["end_ts"], END_TS + HOUR)
+                self.assertEqual(quiet["resets_at"], reset)
+                self.assertEqual(quiet["last_anomaly"], spike["last_anomaly"])
+                self.assertEqual(
+                    json.loads(self.state.read_text(encoding="utf-8")), quiet
+                )
+
+    def test_newer_anomaly_replaces_previous_snapshot(self):
+        first = self.record(self.previous, self.current)
+        second = self.record(
+            {**self.current, "fetched_at": END_TS},
+            {**self.current, "utilization": 25.0},
+            END_TS + HOUR,
+        )
+
+        self.assertIs(second["anomaly"], True)
+        snapshot = second["last_anomaly"]
+        self.assertEqual(snapshot, {key: second[key] for key in first["last_anomaly"]})
+        self.assertEqual(snapshot["end_ts"], END_TS + HOUR)
+        self.assertEqual(snapshot["observed_delta_pct"], 9.0)
+        self.assertNotIn("last_anomaly", snapshot)
+        self.assertEqual(json.loads(self.state.read_text(encoding="utf-8")), second)
+
+    def test_comparable_quiet_interval_in_new_week_clears_last_anomaly(self):
+        self.record(self.previous, self.current)
+        reset = self.current["resets_at"] + WEEK
+        previous = {
+            "resets_at": reset,
+            "utilization": 0.0,
+            "fetched_at": START_TS + WEEK,
+        }
+        quiet = self.record(previous, previous, END_TS + WEEK)
+
+        self.assertIs(quiet["anomaly"], False)
+        self.assertIsNone(quiet["last_anomaly"])
+        self.assertEqual(quiet["resets_at"], reset)
+        self.assertEqual(json.loads(self.state.read_text(encoding="utf-8")), quiet)
+
+    def test_unusable_prior_state_does_not_prevent_writing_quiet_interval(self):
+        spike = self.record(self.previous, self.current)
+        good_snapshot = spike["last_anomaly"]
+        quiet = {**self.previous, "utilization": self.current["utilization"]}
+        invalid = {
+            "malformed": b"{",
+            "non_utf8": b"\xff",
+            "non_dict": b"[]",
+            "incomplete_snapshot": json.dumps({"last_anomaly": {}}).encode(),
+            "nonfinite_snapshot": json.dumps(
+                {"last_anomaly": {**good_snapshot, "expected_delta_pct": float("nan")}}
+            ).encode(),
+            "oversized": json.dumps({"last_anomaly": good_snapshot}).encode()
+            + b" " * (64 * 1024),
+        }
+        for label, payload in invalid.items():
+            with self.subTest(label=label):
+                self.state.write_bytes(payload)
+                result = self.record(quiet, self.current)
+                self.assertIs(result["anomaly"], False)
+                self.assertIsNone(result["last_anomaly"])
+                self.assertEqual(
+                    json.loads(self.state.read_text(encoding="utf-8")), result
+                )
+
+    def test_linked_prior_state_is_replaced_without_reading_or_changing_target(self):
+        spike = self.record(self.previous, self.current)
+        target = self.state.with_name("other.json")
+        self.state.rename(target)
+        self.state.symlink_to(target)
+        quiet = {**self.previous, "utilization": self.current["utilization"]}
+
+        result = self.record(quiet, self.current)
+
+        self.assertIsNone(result["last_anomaly"])
+        self.assertFalse(self.state.is_symlink())
+        self.assertEqual(json.loads(self.state.read_text(encoding="utf-8")), result)
+        self.assertEqual(json.loads(target.read_text(encoding="utf-8")), spike)
 
     def test_abs_reset_tolerance_includes_one_hour_and_equal_utilization(self):
         current = {"utilization": 4.0, "resets_at": self.previous["resets_at"] - HOUR}

@@ -18,6 +18,8 @@ FABLE_PCT_PER_M_OUTPUT = 12.928
 DEFAULT_MIN_UNEXPLAINED_PTS = 3.0
 DEFAULT_MIN_RATE_RATIO = 2.0
 DEFAULT_MIN_EXPECTED_FOR_RATIO = 0.25
+_RESET_TOLERANCE_SECS = 3_600
+_STATE_MAX_BYTES = 64 * 1024
 
 _TOKEN_FIELDS = {
     "input_tokens": "input_tokens",
@@ -280,7 +282,7 @@ def _reconcile_readings(
     ):
         return None
     if (
-        abs(current_resets_at - previous_resets_at) > 3600
+        abs(current_resets_at - previous_resets_at) > _RESET_TOLERANCE_SECS
         or current_utilization < previous_utilization
         or fetched_at <= previous_fetched_at
     ):
@@ -288,7 +290,7 @@ def _reconcile_readings(
     observed_delta = current_utilization - previous_utilization
     if not _is_finite_number(observed_delta):
         return None
-    return reconcile_window(
+    result = reconcile_window(
         projects_dir,
         previous_fetched_at,
         fetched_at,
@@ -298,6 +300,29 @@ def _reconcile_readings(
         min_unexplained_pts=min_unexplained_pts,
         min_rate_ratio=min_rate_ratio,
     )
+
+    result["resets_at"] = current_resets_at
+    return result
+
+
+def _read_reconciliation_state(path: Path) -> dict | None:
+    """Read bounded prior state without following links or blocking on a FIFO."""
+    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+    try:
+        fd = os.open(path, flags)
+        try:
+            if not stat.S_ISREG(os.fstat(fd).st_mode):
+                return None
+            with os.fdopen(fd, "rb", closefd=False) as handle:
+                payload = handle.read(_STATE_MAX_BYTES + 1)
+        finally:
+            os.close(fd)
+        if len(payload) > _STATE_MAX_BYTES:
+            return None
+        document = json.loads(payload.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return document if isinstance(document, dict) else None
 
 
 def record_reconciliation(
@@ -310,7 +335,7 @@ def record_reconciliation(
     min_unexplained_pts: float = DEFAULT_MIN_UNEXPLAINED_PTS,
     min_rate_ratio: float = DEFAULT_MIN_RATE_RATIO,
 ) -> dict[str, object] | None:
-    """Write the latest comparable interval, leaving state alone across resets."""
+    """Write the latest comparable interval and retain its week's last anomaly."""
     result = _reconcile_readings(
         previous_scoped,
         current_scoped,
@@ -321,6 +346,42 @@ def record_reconciliation(
     )
     if result is None:
         return None
+    last_anomaly = None
+    if result["anomaly"]:
+        last_anomaly = {
+            key: result[key]
+            for key in (
+                "start_ts",
+                "end_ts",
+                "resets_at",
+                "previous_utilization",
+                "current_utilization",
+                "observed_delta_pct",
+                "expected_delta_pct",
+                "unexplained_delta_pct",
+                "rate_ratio",
+                "summary",
+            )
+        }
+    else:
+        existing = _read_reconciliation_state(state_path)
+        prior = existing.get("last_anomaly") if existing is not None else None
+        if (
+            isinstance(prior, dict)
+            and all(
+                _is_finite_number(prior.get(key))
+                for key in (
+                    "resets_at",
+                    "end_ts",
+                    "observed_delta_pct",
+                    "expected_delta_pct",
+                    "unexplained_delta_pct",
+                )
+            )
+            and abs(result["resets_at"] - prior["resets_at"]) <= _RESET_TOLERANCE_SECS
+        ):
+            last_anomaly = prior
+    result["last_anomaly"] = last_anomaly
     payload = json.dumps(result).encode("utf-8")
     state_path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     fd, temp_name = tempfile.mkstemp(
