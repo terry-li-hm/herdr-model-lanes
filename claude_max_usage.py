@@ -24,6 +24,9 @@ import time
 import urllib.request
 from collections.abc import Callable
 from datetime import UTC, datetime
+from pathlib import Path
+
+import fable_reconcile
 
 PLUGIN_VERSION = "2.2.0"
 USAGE_URL = "https://api.anthropic.com/api/oauth/usage"
@@ -239,6 +242,25 @@ def extract_scoped_limit(document: object) -> dict | None:
 
 def scoped_cache_path() -> str:
     return os.path.join(os.path.dirname(statusline_cache_path()), SCOPED_CACHE_FILENAME)
+
+
+def reconcile_state_path() -> str:
+    return os.path.join(
+        os.path.dirname(statusline_cache_path()),
+        fable_reconcile.RECONCILE_STATE_FILENAME,
+    )
+
+
+def _load_cached_scoped_limit(path: str | None = None) -> dict | None:
+    """Read a previous scoped meter sample without trusting the cache contents."""
+    try:
+        payload = _read_cache_file(scoped_cache_path() if path is None else path)
+        if payload is None:
+            return None
+        document = json.loads(payload.decode("utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    return document if isinstance(document, dict) else None
 
 
 def save_scoped_limit(
@@ -634,8 +656,9 @@ def main(argv: list[str] | None = None) -> int:
     always calls the endpoint: it records the model-scoped weekly limit
     (the Fable cap) for the status line and prints only that window, while
     also mirroring the official ``five_hour``/``seven_day`` windows into
-    the profile and root status-line caches. When the fresh cache misses
-    and the live fetch fails, an unexpired cache up to 6 hours old is
+    the profile and root status-line caches and reconciling Fable's burn
+    against local transcripts. When the fresh cache misses and the live
+    fetch fails, an unexpired cache up to 6 hours old is
     returned honestly marked ``stale`` instead of failing.
     """
     args = sys.argv[1:] if argv is None else list(argv)
@@ -649,6 +672,7 @@ def main(argv: list[str] | None = None) -> int:
             windows = fetch_usage(
                 read_oauth_token(), timeout=FETCH_TIMEOUT_SECS, include_scoped=True
             )
+            previous_scoped = _load_cached_scoped_limit()
             save_scoped_limit(windows.get("weekly_scoped"), now)
         except (UsageHelperError, OSError) as exc:
             print(f"claude usage error: {exc}", file=sys.stderr)
@@ -664,6 +688,26 @@ def main(argv: list[str] | None = None) -> int:
                 save_statusline_usage(windows, now, path=root_path)
             except OSError:
                 pass
+        try:
+            projects_dir = (
+                Path(
+                    os.environ.get("CLAUDE_CONFIG_DIR")
+                    or os.path.expanduser("~/.claude")
+                )
+                / "projects"
+            )
+            result = fable_reconcile.record_reconciliation(
+                previous_scoped,
+                windows.get("weekly_scoped"),
+                fetched_at=now,
+                projects_dir=projects_dir,
+                state_path=Path(reconcile_state_path()),
+            )
+        except (OSError, ValueError):
+            pass
+        else:
+            if result is not None and result.get("anomaly"):
+                print(f"fable reconcile warning: {result['summary']}", file=sys.stderr)
         print(json.dumps(windows.get("weekly_scoped")))
         return 0
     try:

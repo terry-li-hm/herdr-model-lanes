@@ -1231,6 +1231,158 @@ class ScopedStatuslineMirrorTests(unittest.TestCase):
         self.assertEqual(leftovers, [])
 
 
+class ScopedReconciliationTests(unittest.TestCase):
+    NOW = 1_795_478_400
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.directory = Path(temporary.name)
+        self.config = self.directory / "fixture-config"
+        self.enterContext(
+            mock.patch.dict(
+                os.environ,
+                _state_env(
+                    str(self.directory / "state"),
+                    CLAUDE_CONFIG_DIR=str(self.config),
+                    HOME=str(self.directory / "home"),
+                ),
+                clear=True,
+            )
+        )
+        self.enterContext(mock.patch.object(helper.time, "time", return_value=self.NOW))
+        self.enterContext(
+            mock.patch.object(helper, "read_oauth_token", return_value=SYNTHETIC_TOKEN)
+        )
+        self.previous = {
+            "scope": "Fable",
+            "utilization": 4.0,
+            "resets_at": self.NOW + 86_400,
+        }
+        self.current = {**self.previous, "utilization": 16.0}
+        self.windows = {
+            "weekly_scoped": self.current,
+            "seven_day": {
+                "utilization": 30.0,
+                "resets_at": _iso_timestamp(self.current["resets_at"]),
+            },
+        }
+
+    def run_scoped(self) -> tuple[int, str, str]:
+        with (
+            mock.patch.object(helper, "fetch_usage", return_value=self.windows),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
+            mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
+        ):
+            code = helper.main(["--scoped"])
+        return code, stdout.getvalue(), stderr.getvalue()
+
+    def test_reconciliation_receives_old_sample_after_all_caches_are_written(
+        self,
+    ) -> None:
+        earlier = self.NOW - 3600
+        helper.save_scoped_limit(self.previous, earlier)
+        state_path = Path(helper.reconcile_state_path())
+        self.assertEqual(
+            state_path,
+            Path(helper.scoped_cache_path()).with_name("fable-reconcile.json"),
+        )
+
+        def reconcile_after_writes(*args, **kwargs):
+            self.assertEqual(
+                helper._load_cached_scoped_limit(),
+                {**self.current, "fetched_at": self.NOW},
+            )
+            self.assertTrue(Path(helper.statusline_cache_path()).is_file())
+            self.assertTrue(Path(helper.root_statusline_cache_path()).is_file())
+            return {"anomaly": True, "summary": "synthetic anomaly"}
+
+        with mock.patch.object(
+            helper.fable_reconcile,
+            "record_reconciliation",
+            side_effect=reconcile_after_writes,
+        ) as record:
+            code, stdout, stderr = self.run_scoped()
+        record.assert_called_once_with(
+            {**self.previous, "fetched_at": earlier},
+            self.current,
+            fetched_at=self.NOW,
+            projects_dir=self.config / "projects",
+            state_path=state_path,
+        )
+        self.assertEqual(
+            (code, stdout, stderr),
+            (
+                0,
+                json.dumps(self.current) + "\n",
+                "fable reconcile warning: synthetic anomaly\n",
+            ),
+        )
+
+    def test_reconciliation_errors_do_not_change_output_or_exit_status(self) -> None:
+        for error in (
+            OSError("synthetic write failure"),
+            ValueError("synthetic invalid data"),
+        ):
+            with (
+                self.subTest(error=error),
+                mock.patch.object(
+                    helper.fable_reconcile, "record_reconciliation", side_effect=error
+                ),
+            ):
+                self.assertEqual(
+                    self.run_scoped(), (0, json.dumps(self.current) + "\n", "")
+                )
+
+    def test_missing_projects_reconciles_quietly_for_a_normal_hour(self) -> None:
+        self.current["utilization"] = 5.0
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": ""}):
+            default_projects = self.directory / "home" / ".claude" / "projects"
+            self.assertFalse(default_projects.exists())
+            helper.save_scoped_limit(self.previous, self.NOW - 3600)
+            with mock.patch.object(
+                helper.fable_reconcile,
+                "scan_fable_transcripts",
+                wraps=helper.fable_reconcile.scan_fable_transcripts,
+            ) as scan:
+                self.assertEqual(
+                    self.run_scoped(), (0, json.dumps(self.current) + "\n", "")
+                )
+            scan.assert_called_once_with(default_projects, self.NOW - 3600, self.NOW)
+            record = json.loads(
+                Path(helper.reconcile_state_path()).read_text(encoding="utf-8")
+            )
+        self.assertFalse(record["anomaly"])
+        self.assertEqual(record["observed_delta_pct"], 1.0)
+        self.assertEqual(record["expected_delta_pct"], 0.0)
+
+    def test_missing_scoped_window_still_prints_null(self) -> None:
+        self.windows["weekly_scoped"] = None
+        helper.save_scoped_limit(self.previous, self.NOW - 3600)
+        self.assertEqual(self.run_scoped(), (0, "null\n", ""))
+        self.assertIsNone(helper._load_cached_scoped_limit())
+        self.assertFalse(Path(helper.reconcile_state_path()).exists())
+
+    def test_scoped_cache_loader_refuses_bad_shapes_symlinks_and_oversize(self) -> None:
+        path = self.directory / helper.SCOPED_CACHE_FILENAME
+        self.assertIsNone(helper._load_cached_scoped_limit(str(path)))
+        for payload in (
+            b"[]",
+            b"null",
+            b"{",
+            b"\xff",
+            b"{} " + b" " * helper.STATUSLINE_CACHE_MAX_BYTES,
+        ):
+            with self.subTest(payload_size=len(payload)):
+                path.write_bytes(payload)
+                self.assertIsNone(helper._load_cached_scoped_limit(str(path)))
+        path.write_text(json.dumps(self.previous), encoding="utf-8")
+        link = self.directory / "link.json"
+        link.symlink_to(path)
+        self.assertIsNone(helper._load_cached_scoped_limit(str(link)))
+        self.assertEqual(helper._load_cached_scoped_limit(str(path)), self.previous)
+
+
 class SaveStatuslineUsageTests(unittest.TestCase):
     """Unit tests for the atomic status-line cache writer."""
 
