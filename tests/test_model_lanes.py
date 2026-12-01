@@ -5,6 +5,7 @@ import sys
 import tempfile
 import tomllib
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -16,6 +17,27 @@ NOW = 1_700_000_000
 def window(used: int, remaining: int, reset_delta: int | None) -> quota.QuotaWindow:
     resets_at = None if reset_delta is None else NOW + reset_delta
     return quota.QuotaWindow(used, remaining, resets_at)
+
+
+def codex_bank_usage(bank: object) -> quota.CodexUsage:
+    return quota.parse_codex_usage(
+        {
+            "rateLimits": {
+                "primary": {
+                    "usedPercent": 11,
+                    "windowDurationMins": 10_080,
+                    "resetsAt": NOW + 10_000,
+                },
+                "planType": "pro",
+            },
+            "rateLimitResetCredits": bank,
+        },
+        NOW,
+    )
+
+
+def credit_detail(credit_id: str, expires_at: object) -> dict:
+    return {"id": credit_id, "status": "available", "expiresAt": expires_at}
 
 
 class CodexParseTests(unittest.TestCase):
@@ -72,7 +94,15 @@ class CodexParseTests(unittest.TestCase):
                     "not a credit",
                     *[
                         {"expiresAt": value, "status": "available"}
-                        for value in (None, True, 0, -1, "10", float("inf"), float("nan"))
+                        for value in (
+                            None,
+                            True,
+                            0,
+                            -1,
+                            "10",
+                            float("inf"),
+                            float("nan"),
+                        )
                     ],
                 ],
             },
@@ -86,7 +116,11 @@ class CodexParseTests(unittest.TestCase):
             (
                 quota.CodexResetCredit(NOW + 1_000),
                 quota.CodexResetCredit(
-                    NOW + 2_000, NOW - 11, "available", "otherResetType", "Another reset"
+                    NOW + 2_000,
+                    NOW - 11,
+                    "available",
+                    "otherResetType",
+                    "Another reset",
                 ),
             ),
         )
@@ -101,12 +135,120 @@ class CodexParseTests(unittest.TestCase):
                 },
             },
         }
-        self.assertEqual(quota.parse_codex_usage(payload, NOW).reset_credits, ())
+        usage = quota.parse_codex_usage(payload, NOW)
+        self.assertEqual(usage.reset_credits, ())
+        self.assertIsNone(usage.reset_credit_bank)
         for bank in (None, [], "invalid", {}, {"credits": {}}):
             with self.subTest(bank=bank):
                 payload["rateLimitResetCredits"] = bank
                 usage = quota.parse_codex_usage(payload, NOW)
                 self.assertEqual(usage.reset_credits, ())
+                self.assertIsNone(usage.reset_credit_bank)
+
+    def test_authoritative_count_and_coverage(self) -> None:
+        early = credit_detail("early", NOW + 10)
+        later = credit_detail("later", NOW + 20)
+        same_date = credit_detail("same-date", NOW + 10)
+        no_expiry = credit_detail("no-expiry", None)
+        inactive = [
+            {"id": "spent", "status": "used"},
+            {**credit_detail("redeeming", None), "status": "redeeming"},
+            {**credit_detail("redeemed", NOW + 30), "status": "redeemed"},
+        ]
+        cases = (
+            (3, None, False, 0, ()),
+            (3, [early], False, 0, (NOW + 10,)),
+            (2, [later, *inactive, early], True, 0, (NOW + 10, NOW + 20)),
+            (2, [early, same_date], True, 0, (NOW + 10,) * 2),
+            (2, [early, no_expiry], True, 1, (NOW + 10,)),
+            (2, [no_expiry, credit_detail("another", None)], True, 2, ()),
+            (3, [early, no_expiry], False, 1, (NOW + 10,)),
+            (0, None, True, 0, ()),
+            (0, inactive, True, 0, ()),
+            (0, [early], False, 0, (NOW + 10,)),
+            (0, {}, False, 0, ()),
+        )
+        for count, credits, complete, non_expiring, dates in cases:
+            with self.subTest(count=count, credits=credits):
+                usage = codex_bank_usage({"availableCount": count, "credits": credits})
+                self.assertEqual(
+                    usage.reset_credit_bank,
+                    quota.CodexResetCreditBank(count, complete, non_expiring),
+                )
+                self.assertEqual(
+                    tuple(c.expires_at for c in usage.reset_credits), dates
+                )
+
+        self.assertEqual(
+            codex_bank_usage({"availableCount": 0}).reset_credit_bank,
+            quota.CodexResetCreditBank(0, True, 0),
+        )
+
+    def test_dated_details_never_supply_an_unreported_count(self) -> None:
+        credits = [credit_detail("one", NOW + 10)]
+        banks = (
+            {"credits": credits},
+            *(
+                {"availableCount": count, "credits": credits}
+                for count in (None, -1, True, False, 1.0, "1")
+            ),
+        )
+        for bank in banks:
+            with self.subTest(bank=bank):
+                usage = codex_bank_usage(bank)
+                self.assertIsNone(usage.reset_credit_bank)
+                self.assertEqual(
+                    usage.reset_credits, (quota.CodexResetCredit(NOW + 10),)
+                )
+
+    def test_unusable_or_contradictory_details_do_not_prove_coverage(self) -> None:
+        early = credit_detail("one", NOW + 10)
+        missing_expiry = {"id": "one", "status": "available"}
+        cases = (
+            (1, [missing_expiry], 0),
+            (1, [{"status": "available", "expiresAt": NOW + 10}], 0),
+            (1, [credit_detail(" ", None)], 0),
+            (2, [early, credit_detail("one", NOW + 20)], 0),
+            (1, [early, early], 0),
+            (1, [credit_detail("one", None), credit_detail("one", None)], 1),
+            (1, [early, credit_detail("another", NOW + 20)], 0),
+            (1, [early, {"id": "one", "status": "used"}], 0),
+            (1, [early, {"id": "other", "expiresAt": NOW + 20}], 0),
+            (1, [early, "not a credit"], 0),
+            *(
+                (1, [credit_detail("one", expiry)], 0)
+                for expiry in (
+                    NOW,
+                    NOW - 1,
+                    NOW + 1.0,
+                    str(NOW + 1),
+                    True,
+                    float("inf"),
+                    10**20,
+                )
+            ),
+        )
+        for count, credits, non_expiring in cases:
+            with self.subTest(count=count, credits=credits):
+                usage = codex_bank_usage({"availableCount": count, "credits": credits})
+                self.assertEqual(
+                    usage.reset_credit_bank,
+                    quota.CodexResetCreditBank(count, False, non_expiring),
+                )
+
+    def test_excess_explicit_nulls_invalidate_only_the_bank(self) -> None:
+        dated = credit_detail("dated", NOW + 10)
+        nulls = [credit_detail("first", None), credit_detail("second", None)]
+        for count in (0, 1):
+            with self.subTest(count=count):
+                usage = codex_bank_usage(
+                    {"availableCount": count, "credits": [dated, *nulls]}
+                )
+                self.assertIsNone(usage.reset_credit_bank)
+                self.assertEqual(usage.weekly, window(11, 89, 10_000))
+                self.assertEqual(
+                    usage.reset_credits, (quota.CodexResetCredit(NOW + 10),)
+                )
 
     def test_selects_weekly_window_by_duration_not_position(self) -> None:
         payload = {
@@ -290,7 +432,6 @@ class CacheTests(unittest.TestCase):
         )
         self.assertNotIn("access_token", json.dumps(claude_raw).lower())
 
-
     def test_codex_cache_round_trips_and_ignores_bad_reset_credits(self) -> None:
         credit = quota.CodexResetCredit(NOW + 3_600, NOW - 3_600)
         codex = quota.CodexUsage(window(11, 89, 6 * 86_400), NOW, "pro", (credit,))
@@ -326,6 +467,103 @@ class CacheTests(unittest.TestCase):
                     self.assertEqual(
                         quota.load_codex_cache(path),
                         quota.CodexUsage(codex.weekly, NOW, "pro"),
+                    )
+
+    def test_codex_credit_bank_round_trips_only_normalized_evidence(self) -> None:
+        dated = credit_detail("private-dated-id", NOW + 10)
+        non_expiring = {
+            **credit_detail("private-non-expiring-id", None),
+            "title": "Uncached non-expiring title",
+        }
+        cases = (
+            (2, [dated], False, 0),
+            (2, [dated, non_expiring], True, 1),
+            (1, [non_expiring], True, 1),
+            (3, None, False, 0),
+            (0, None, True, 0),
+            (2, [non_expiring], False, 1),
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / quota.CODEX_CACHE_FILENAME
+            for count, credits, complete, non_expiring_count in cases:
+                with self.subTest(count=count, credits=credits):
+                    usage = codex_bank_usage(
+                        {"availableCount": count, "credits": credits}
+                    )
+                    quota.save_codex_cache(path, usage)
+                    encoded = path.read_text()
+                    raw = json.loads(encoded)
+                    self.assertEqual(
+                        raw["reset_credit_bank"],
+                        {
+                            "available_count": count,
+                            "expiries_complete": complete,
+                            "non_expiring_count": non_expiring_count,
+                        },
+                    )
+                    self.assertNotIn("private-", encoded)
+                    self.assertNotIn(non_expiring["title"], encoded)
+                    self.assertEqual(quota.load_codex_cache(path), usage)
+
+    def test_malformed_cached_bank_metadata_leaves_legacy_usage_intact(self) -> None:
+        usage = codex_bank_usage({"credits": [credit_detail("one", NOW + 10)]})
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / quota.CODEX_CACHE_FILENAME
+            invalid_usage = replace(
+                usage, reset_credit_bank=quota.CodexResetCreditBank(1, False, 2)
+            )
+            quota.save_codex_cache(path, invalid_usage)
+            raw = json.loads(path.read_text())
+            self.assertNotIn("reset_credit_bank", raw)
+            self.assertEqual(quota.load_codex_cache(path), usage)
+
+            complete = {
+                "available_count": 1,
+                "expiries_complete": True,
+                "non_expiring_count": 0,
+            }
+            for malformed in (
+                None,
+                [],
+                {"available_count": 1, "expiries_complete": True},
+                {**complete, "available_count": True},
+                {**complete, "available_count": -1},
+                {**complete, "expiries_complete": 1},
+                {**complete, "non_expiring_count": -1},
+                {**complete, "non_expiring_count": 0.0},
+                {**complete, "non_expiring_count": 2},
+                {**complete, "non_expiring_count": 2, "expiries_complete": False},
+            ):
+                with self.subTest(bank=malformed):
+                    raw["reset_credit_bank"] = malformed
+                    path.write_text(json.dumps(raw))
+                    self.assertEqual(quota.load_codex_cache(path), usage)
+
+    def test_cached_claim_requires_accounted_for_dates_without_coercion(self) -> None:
+        usage = codex_bank_usage(
+            {"availableCount": 1, "credits": [credit_detail("one", NOW + 10)]}
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / quota.CODEX_CACHE_FILENAME
+            quota.save_codex_cache(path, usage)
+            raw = json.loads(path.read_text())
+            dated = raw["reset_credits"][0]
+            for credits in (
+                None,
+                [],
+                [dated, dated],
+                [{**dated, "expires_at": float(NOW + 10)}],
+                [{**dated, "expires_at": NOW}],
+                [{**dated, "status": "used"}],
+            ):
+                with self.subTest(credits=credits):
+                    raw["reset_credits"] = credits
+                    path.write_text(json.dumps(raw))
+                    loaded = quota.load_codex_cache(path)
+                    self.assertEqual(loaded.weekly, usage.weekly)
+                    self.assertEqual(
+                        loaded.reset_credit_bank,
+                        quota.CodexResetCreditBank(1, False, 0),
                     )
 
     def test_loads_legacy_codex_cache_without_reset_credits(self) -> None:
@@ -395,6 +633,23 @@ class CodexResetHistoryTests(unittest.TestCase):
         self.save(undated, later, dated, now=NOW + 1)
         self.assertEqual(self.history.read_bytes(), first)
 
+    def test_bank_metadata_leaves_legacy_history_and_sidebar_unchanged(self) -> None:
+        dated = credit_detail("dated", NOW + 100)
+        legacy = codex_bank_usage({"credits": [dated]})
+        quota.save_codex_cache(self.cache, legacy)
+        history_before = self.history.read_bytes()
+        enriched = codex_bank_usage(
+            {"availableCount": 2, "credits": [dated, credit_detail("no-date", None)]}
+        )
+        quota.save_codex_cache(self.cache, enriched)
+
+        self.assertEqual(enriched.reset_credits, legacy.reset_credits)
+        self.assertEqual(self.history.read_bytes(), history_before)
+        self.assertEqual(
+            quota.format_quota(enriched, None, now=NOW),
+            quota.format_quota(legacy, None, now=NOW),
+        )
+
     def test_empty_only_bank_does_not_create_history(self) -> None:
         self.save()
         self.save(quota.CodexResetCredit(NOW), now=NOW + 1)
@@ -416,7 +671,9 @@ class CodexResetHistoryTests(unittest.TestCase):
         self.assertEqual(entries[2]["consumed_or_removed_expiries"], [])
         self.assertEqual(entries[2]["next_expires_at"], second.expires_at)
         self.assertEqual(entries[3]["expired_expiries"], [])
-        self.assertEqual(entries[3]["consumed_or_removed_expiries"], [second.expires_at])
+        self.assertEqual(
+            entries[3]["consumed_or_removed_expiries"], [second.expires_at]
+        )
         self.assertEqual(entries[3]["available_count"], 0)
         self.assertIsNone(entries[3]["next_expires_at"])
         self.assertEqual(entries[3]["credits"], [])
@@ -438,7 +695,9 @@ class CodexResetHistoryTests(unittest.TestCase):
         self.save(credit)
         initial = quota.load_codex_reset_history(self.history)
         with self.history.open("ab") as handle:
-            handle.write(b'\n[]\nnull\n{"bad":NaN}\n{"credits":"invalid"}\n\xff\n{"trunc')
+            handle.write(
+                b'\n[]\nnull\n{"bad":NaN}\n{"credits":"invalid"}\n\xff\n{"trunc'
+            )
         damaged = self.history.read_bytes()
         objects = initial + [{"credits": "invalid"}]
         self.assertEqual(quota.load_codex_reset_history(self.history), objects)
@@ -449,8 +708,12 @@ class CodexResetHistoryTests(unittest.TestCase):
         entries = quota.load_codex_reset_history(self.history)
         self.assertEqual(len(entries), 3)
         self.assertEqual(entries[:-1], objects)
-        self.assertEqual(entries[-1]["consumed_or_removed_expiries"], [credit.expires_at])
-        self.assertEqual(quota.load_codex_reset_history(self.history, limit=2), entries[-2:])
+        self.assertEqual(
+            entries[-1]["consumed_or_removed_expiries"], [credit.expires_at]
+        )
+        self.assertEqual(
+            quota.load_codex_reset_history(self.history, limit=2), entries[-2:]
+        )
         self.assertEqual(quota.load_codex_reset_history(self.history, limit=0), [])
 
     def test_unusable_history_does_not_block_cache_write(self) -> None:

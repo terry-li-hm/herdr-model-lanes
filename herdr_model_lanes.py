@@ -183,11 +183,21 @@ class CodexResetCredit:
 
 
 @dataclass(frozen=True)
+class CodexResetCreditBank:
+    """Authoritative count and expiry coverage at the snapshot's fetch time."""
+
+    available_count: int
+    expiries_complete: bool
+    non_expiring_count: int
+
+
+@dataclass(frozen=True)
 class CodexUsage:
     weekly: QuotaWindow
     fetched_at: int
     plan: str
     reset_credits: tuple[CodexResetCredit, ...] = ()
+    reset_credit_bank: CodexResetCreditBank | None = None
 
 
 @dataclass(frozen=True)
@@ -335,6 +345,64 @@ def _parse_reset_credits(
     return tuple(sorted(credits, key=lambda credit: credit.expires_at))
 
 
+def _is_future_credit_expiry(value: object, fetched_at: int) -> bool:
+    # Last Unix second representable as a UTC calendar date (9999-12-31).
+    return type(value) is int and max(0, fetched_at) < value <= 253_402_300_799
+
+
+def _parse_reset_credit_bank(
+    value: object, fetched_at: int
+) -> CodexResetCreditBank | None:
+    if not isinstance(value, dict):
+        return None
+    count = value.get("availableCount")
+    if type(count) is not int or count < 0:
+        return None
+
+    credits = value.get("credits")
+    if not isinstance(credits, list):
+        # A null or absent list reports only the count; zero needs no details.
+        return CodexResetCreditBank(count, count == 0 and credits is None, 0)
+
+    available_ids: set[str] = set()
+    inactive_ids: set[str] = set()
+    non_expiring_ids: set[str] = set()
+    complete = True
+    for credit in credits:
+        if not isinstance(credit, dict):
+            complete = False
+            continue
+        status = credit.get("status")
+        status = status.lower() if isinstance(status, str) else None
+        credit_id = credit.get("id")
+        has_id = isinstance(credit_id, str) and bool(credit_id.strip())
+        if status in ("used", "expired", "redeeming", "redeemed"):
+            if has_id:
+                inactive_ids.add(credit_id)
+            continue
+        if status != "available" or not has_id:
+            complete = False
+            continue
+        if credit_id in available_ids:
+            complete = False
+        available_ids.add(credit_id)
+        if "expiresAt" in credit and credit["expiresAt"] is None:
+            non_expiring_ids.add(credit_id)
+        elif not _is_future_credit_expiry(credit.get("expiresAt"), fetched_at):
+            complete = False
+
+    complete = (
+        complete
+        and len(available_ids) == count
+        and available_ids.isdisjoint(inactive_ids)
+    )
+    non_expiring = len(non_expiring_ids)
+    if non_expiring > count:
+        # This contradiction cannot be represented without misreporting a count.
+        return None
+    return CodexResetCreditBank(count, complete, non_expiring)
+
+
 def parse_codex_usage(payload: dict, fetched_at: int) -> CodexUsage:
     """Parse an ``account/rateLimits/read`` result."""
     if not isinstance(payload, dict):
@@ -362,6 +430,7 @@ def parse_codex_usage(payload: dict, fetched_at: int) -> CodexUsage:
         reset_credits=_parse_reset_credits(
             credit_bank.get("credits") if isinstance(credit_bank, dict) else None
         ),
+        reset_credit_bank=_parse_reset_credit_bank(credit_bank, fetched_at),
     )
 
 
@@ -822,7 +891,9 @@ def _reject_json_constant(value: str) -> NoReturn:
 def _codex_reset_history_objects(handle: BinaryIO) -> Iterator[dict]:
     for line in handle:
         try:
-            entry = json.loads(line.decode("utf-8"), parse_constant=_reject_json_constant)
+            entry = json.loads(
+                line.decode("utf-8"), parse_constant=_reject_json_constant
+            )
         except (ValueError, RecursionError):
             continue
         if isinstance(entry, dict):
@@ -852,7 +923,9 @@ def _sorted_reset_signatures(
     )
 
 
-def _stored_reset_signature(credits: object) -> tuple[_ResetCreditSignature, ...] | None:
+def _stored_reset_signature(
+    credits: object,
+) -> tuple[_ResetCreditSignature, ...] | None:
     if not isinstance(credits, list):
         return None
     signature = []
@@ -881,7 +954,9 @@ def _append_codex_reset_history(path: Path, usage: CodexUsage) -> None:
         for c in _active_reset_credits(usage.reset_credits, now)
     )
     try:
-        with _open_codex_reset_history(path, append=True, create=bool(current)) as handle:
+        with _open_codex_reset_history(
+            path, append=True, create=bool(current)
+        ) as handle:
             # Compare and append under one lock, including for direct cache writers.
             fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
             handle.seek(0)
@@ -902,7 +977,9 @@ def _append_codex_reset_history(path: Path, usage: CodexUsage) -> None:
                 "next_expires_at": current[0][0] if current else None,
                 "added_expiries": sorted(current_expiries - previous_expiries),
                 "expired_expiries": [expiry for expiry in removed if expiry <= now],
-                "consumed_or_removed_expiries": [expiry for expiry in removed if expiry > now],
+                "consumed_or_removed_expiries": [
+                    expiry for expiry in removed if expiry > now
+                ],
                 "credits": [
                     {
                         "expires_at": expires_at,
@@ -926,17 +1003,61 @@ def _append_codex_reset_history(path: Path, usage: CodexUsage) -> None:
         pass
 
 
-def save_codex_cache(path: Path, usage: CodexUsage) -> None:
-    _save_json(
-        path,
-        {
-            "weekly": _window_to_dict(usage.weekly),
-            "fetched_at": usage.fetched_at,
-            "plan": usage.plan,
-            "reset_credits": [asdict(credit) for credit in usage.reset_credits],
-        },
+def _valid_reset_credit_bank_counts(count: object, non_expiring: object) -> bool:
+    return (
+        type(count) is int and type(non_expiring) is int and 0 <= non_expiring <= count
     )
+
+
+def save_codex_cache(path: Path, usage: CodexUsage) -> None:
+    payload = {
+        "weekly": _window_to_dict(usage.weekly),
+        "fetched_at": usage.fetched_at,
+        "plan": usage.plan,
+        "reset_credits": [asdict(credit) for credit in usage.reset_credits],
+    }
+    bank = usage.reset_credit_bank
+    if bank is not None and _valid_reset_credit_bank_counts(
+        bank.available_count, bank.non_expiring_count
+    ):
+        payload["reset_credit_bank"] = asdict(bank)
+    _save_json(path, payload)
     _append_codex_reset_history(path.with_name(CODEX_RESET_HISTORY_FILENAME), usage)
+
+
+def _load_reset_credit_bank(
+    value: object, credits: object, fetched_at: object
+) -> CodexResetCreditBank | None:
+    if not isinstance(value, dict) or value.keys() != {
+        "available_count",
+        "expiries_complete",
+        "non_expiring_count",
+    }:
+        return None
+    count = value["available_count"]
+    complete = value["expiries_complete"]
+    non_expiring = value["non_expiring_count"]
+    if type(complete) is not bool or not _valid_reset_credit_bank_counts(
+        count, non_expiring
+    ):
+        return None
+
+    # Only the producer saw credit IDs. Keep its coverage claim only if the
+    # cached dates support it, without using legacy normalization as proof.
+    if complete:
+        credits = [] if credits is None else credits
+        complete = (
+            type(fetched_at) is int
+            and isinstance(credits, list)
+            and len(credits) == count - non_expiring
+            and all(
+                isinstance(credit, dict)
+                and credit.get("status") == "available"
+                and _is_future_credit_expiry(credit.get("expires_at"), fetched_at)
+                for credit in credits
+            )
+        )
+    return CodexResetCreditBank(count, complete, non_expiring)
 
 
 def load_codex_cache(path: Path) -> CodexUsage | None:
@@ -945,11 +1066,14 @@ def load_codex_cache(path: Path) -> CodexUsage | None:
         weekly = _window_from_dict(raw["weekly"], "Codex weekly")
         if weekly is None or weekly.resets_at is None:
             return None
+        fetched_at = raw["fetched_at"]
+        credits = raw.get("reset_credits")
         return CodexUsage(
             weekly,
-            int(raw["fetched_at"]),
+            int(fetched_at),
             str(raw.get("plan", "")),
-            _parse_reset_credits(raw.get("reset_credits"), cached=True),
+            _parse_reset_credits(credits, cached=True),
+            _load_reset_credit_bank(raw.get("reset_credit_bank"), credits, fetched_at),
         )
     except (OSError, KeyError, TypeError, ValueError):
         return None
