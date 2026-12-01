@@ -24,6 +24,19 @@
         "planType": "pro",
         "rateLimitReachedType": null
       },
+      "rateLimitResetCredits": {
+        "availableCount": 1,
+        "credits": [
+          {
+            "resetType": "codexRateLimits",
+            "status": "available",
+            "grantedAt": 1792767600,
+            "expiresAt": 1795363200,
+            "title": "Full reset",
+            "description": "Synthetic example of a banked Codex reset."
+          }
+        ]
+      },
       "rateLimitsByLimitId": {
         "codex": {
           "limitId": "codex",

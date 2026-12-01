@@ -6,6 +6,7 @@ import shutil
 import signal
 import tempfile
 import unittest
+from datetime import UTC
 from pathlib import Path
 from unittest import mock
 
@@ -151,6 +152,109 @@ class UsageCommandTests(HermeticUsageTests):
         self.assertIn("Antigravity Gemini (Ag) 90% · 6d0h", out)
         self.assertIn("Kimi coding (Km) 80% · 4d0h", out)
         self.assertIn("Cursor monthly (Cu) 60% · 12d0h", out)
+
+    def test_banked_resets_in_plain_plan_and_json(self) -> None:
+        weekly = window(11, 89, 6 * 86_400 + 13 * 3_600)
+        earliest = NOW + 19 * 3_600
+        credits = (
+            quota.CodexResetCredit(NOW + 8 * 86_400),
+            quota.CodexResetCredit(NOW, NOW - 3_600),
+            quota.CodexResetCredit(NOW + 1, status="used"),
+            quota.CodexResetCredit(NOW + 3 * 86_400),
+            quota.CodexResetCredit(earliest, NOW - 3_600),
+        )
+        self.stub_refresh("codex", quota.CodexUsage(weekly, NOW, "pro", credits))
+        format_expiry = quota._format_credit_expiry
+        with mock.patch.object(
+            quota,
+            "_format_credit_expiry",
+            side_effect=lambda ts: format_expiry(ts, UTC),
+        ):
+            plain_code, plain = self.run_usage([])
+            planned_code, planned = self.run_usage(["--plan"])
+
+        self.assertEqual((plain_code, planned_code), (0, 0))
+        summary = (
+            "Codex banked resets (3): 2023-11-15 17:13 UTC, "
+            "2023-11-17 22:13 UTC, 2023-11-22 22:13 UTC"
+        )
+        codex_line = "Codex weekly (Cx) 89% · 6d13h · 3 banked resets (next 19h)"
+        plain_lines = plain.splitlines()
+        self.assertEqual(len(plain_lines), 8)
+        self.assertEqual(plain_lines[0], codex_line)
+        self.assertEqual(plain_lines[7], summary)
+        planned_lines = planned.splitlines()
+        self.assertEqual(planned_lines[0], f"{codex_line} [surplus]")
+        self.assertEqual(planned_lines[7], summary)
+        self.assertTrue(planned_lines[8].startswith("Main Claude weekly pace:"))
+        self.assertTrue(planned_lines[9].startswith("surplus Codex weekly (Cx):"))
+
+        for argv in (["--json"], ["--plan", "--json"]):
+            with self.subTest(argv=argv):
+                code, encoded = self.run_usage(argv)
+                self.assertEqual(code, 0)
+                providers = json.loads(encoded)["providers"]
+                expected = {
+                    "remaining_percent": 89,
+                    "resets_at": weekly.resets_at,
+                    "stale": False,
+                    "error": None,
+                    "available_reset_credits": 3,
+                    "next_reset_credit_expires_at": earliest,
+                    "reset_credits": [
+                        {
+                            "expires_at": credit.expires_at,
+                            "granted_at": credit.granted_at,
+                            "reset_type": "codexRateLimits",
+                            "title": "Full reset",
+                        }
+                        for credit in (credits[4], credits[3], credits[0])
+                    ],
+                }
+                if "--plan" in argv:
+                    expected["state"] = "surplus"
+                self.assertEqual(providers["codex"], expected)
+                credit_keys = {
+                    "available_reset_credits",
+                    "next_reset_credit_expires_at",
+                    "reset_credits",
+                }
+                for name, provider in providers.items():
+                    if name != "codex":
+                        self.assertTrue(credit_keys.isdisjoint(provider))
+
+    def test_one_banked_reset_uses_singular(self) -> None:
+        credit = quota.CodexResetCredit(NOW + 3_600)
+        self.stub_refresh(
+            "codex", quota.CodexUsage(CODEX_OK.weekly, NOW, "pro", (credit,))
+        )
+
+        code, out = self.run_usage([])
+
+        self.assertEqual(code, 0)
+        self.assertTrue(out.splitlines()[0].endswith(" · 1 banked reset (next 1h)"))
+        self.assertTrue(out.splitlines()[-1].startswith("Codex banked resets (1): "))
+
+    def test_inactive_resets_leave_plain_output_unchanged(self) -> None:
+        _, original = self.run_usage([])
+        _, original_plan = self.run_usage(["--plan"])
+        credits = (
+            quota.CodexResetCredit(NOW - 1),
+            quota.CodexResetCredit(NOW),
+            quota.CodexResetCredit(NOW + 3_600, status="used"),
+        )
+        self.stub_refresh(
+            "codex", quota.CodexUsage(CODEX_OK.weekly, NOW, "pro", credits)
+        )
+
+        self.assertEqual(self.run_usage([]), (0, original))
+        self.assertEqual(self.run_usage(["--plan"]), (0, original_plan))
+        code, out = self.run_usage(["--json"])
+        self.assertEqual(code, 0)
+        codex = json.loads(out)["providers"]["codex"]
+        self.assertEqual(codex["available_reset_credits"], 0)
+        self.assertIsNone(codex["next_reset_credit_expires_at"])
+        self.assertEqual(codex["reset_credits"], [])
 
     def test_antigravity_claude_row_in_plain_plan_and_json(self) -> None:
         self.stub_refresh("antigravity", ANTIGRAVITY_CLAUDE)
@@ -324,6 +428,39 @@ class UsageCommandTests(HermeticUsageTests):
         self.assertEqual(quota.usage_plan_state(missing_reset, NOW), "unknown")
         self.assertEqual(quota.usage_plan_state(stale, NOW), "unknown")
         self.assertEqual(quota.usage_plan_state(expired, NOW), "unknown")
+
+    def test_plan_state_only_uses_eligible_earlier_credits(self) -> None:
+        weekly = window(11, 89, 6 * 86_400 + 13 * 3_600)
+        later = quota.CodexResetCredit(NOW + 8 * 86_400)
+        early = quota.CodexResetCredit(NOW + 19 * 3_600)
+        ineligible = (
+            later,
+            quota.CodexResetCredit(weekly.resets_at),
+            quota.CodexResetCredit(NOW),
+            quota.CodexResetCredit(NOW + 1, status="used"),
+            quota.CodexResetCredit(NOW + 2, reset_type="otherResetType"),
+        )
+        cases = (
+            ("earlier credit", weekly, False, (*ineligible, early), "surplus"),
+            ("no eligible credit", weekly, False, ineligible, "on_pace"),
+            (
+                "earlier reset improves pace without triggering surplus",
+                window(35, 65, 6 * 86_400),
+                False,
+                (quota.CodexResetCredit(NOW + 3 * 86_400),),
+                "on_pace",
+            ),
+            ("zero quota", window(100, 0, 6 * 86_400), False, (early,), "conserve"),
+            ("stale", weekly, True, (early,), "unknown"),
+            ("no window", None, False, (early,), "unknown"),
+            ("no reset", window(11, 89, None), False, (early,), "unknown"),
+            ("expired window", window(11, 89, 0), False, (early,), "unknown"),
+        )
+        for label, quota_window, stale, credits, expected in cases:
+            with self.subTest(label=label):
+                row = quota.UsageRow("codex", "Cx", quota_window, stale, None, credits)
+                self.assertEqual(quota.usage_plan_state(row, NOW), expected)
+                self.assertIs(row.window, quota_window)
 
     def test_plan_state_surplus_below_twenty_at_high_health(self) -> None:
         row = quota.UsageRow("x", "X", window(90, 10, 3_600), False, None)

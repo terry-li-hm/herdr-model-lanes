@@ -27,8 +27,8 @@ import time
 import tomllib
 from collections.abc import Iterator
 from contextlib import contextmanager
-from dataclasses import asdict, dataclass
-from datetime import datetime
+from dataclasses import asdict, dataclass, replace
+from datetime import UTC, datetime, tzinfo
 from pathlib import Path
 
 import antigravity_usage
@@ -170,10 +170,20 @@ class FableAnomaly:
 
 
 @dataclass(frozen=True)
+class CodexResetCredit:
+    expires_at: int
+    granted_at: int | None = None
+    status: str = "available"
+    reset_type: str = "codexRateLimits"
+    title: str = "Full reset"
+
+
+@dataclass(frozen=True)
 class CodexUsage:
     weekly: QuotaWindow
     fetched_at: int
     plan: str
+    reset_credits: tuple[CodexResetCredit, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -244,6 +254,7 @@ class UsageRow:
     window: QuotaWindow | None
     stale: bool
     error: str | None
+    reset_credits: tuple[CodexResetCredit, ...] = ()
 
 
 # ---------------------------------------------------------------------------
@@ -277,6 +288,49 @@ def _pick_weekly_window(rate_limits: dict) -> dict:
     raise QuotaError("no weekly (10,080-minute) Codex window in response")
 
 
+def _credit_epoch(value: object) -> int | None:
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return None
+    if value <= 0 or (isinstance(value, float) and not math.isfinite(value)):
+        return None
+    return max(1, int(value))
+
+
+def _parse_reset_credits(
+    value: object, *, cached: bool = False
+) -> tuple[CodexResetCredit, ...]:
+    if not isinstance(value, list):
+        return ()
+    expires_key = "expires_at" if cached else "expiresAt"
+    granted_key = "granted_at" if cached else "grantedAt"
+    reset_type_key = "reset_type" if cached else "resetType"
+    credits = []
+    for entry in value:
+        if not isinstance(entry, dict):
+            continue
+        status = entry.get("status")
+        if not isinstance(status, str) or status.lower() != "available":
+            continue
+        expires_at = _credit_epoch(entry.get(expires_key))
+        if expires_at is None:
+            continue
+        reset_type = entry.get(reset_type_key)
+        title = entry.get("title")
+        credits.append(
+            CodexResetCredit(
+                expires_at=expires_at,
+                granted_at=_credit_epoch(entry.get(granted_key)),
+                reset_type=(
+                    reset_type
+                    if isinstance(reset_type, str) and reset_type
+                    else "codexRateLimits"
+                ),
+                title=title if isinstance(title, str) and title else "Full reset",
+            )
+        )
+    return tuple(sorted(credits, key=lambda credit: credit.expires_at))
+
+
 def parse_codex_usage(payload: dict, fetched_at: int) -> CodexUsage:
     """Parse an ``account/rateLimits/read`` result."""
     if not isinstance(payload, dict):
@@ -296,10 +350,14 @@ def parse_codex_usage(payload: dict, fetched_at: int) -> CodexUsage:
     if plan and any(marker in plan.lower() for marker in NON_SUBSCRIPTION_PLAN_MARKERS):
         raise QuotaError(f"Codex plan {plan!r} is not a subscription plan")
 
+    credit_bank = payload.get("rateLimitResetCredits")
     return CodexUsage(
         weekly=QuotaWindow(used, remaining, int(resets_at)),
         fetched_at=fetched_at,
         plan=plan,
+        reset_credits=_parse_reset_credits(
+            credit_bank.get("credits") if isinstance(credit_bank, dict) else None
+        ),
     )
 
 
@@ -475,6 +533,25 @@ def _countdown(resets_at: int | None, now: int) -> str:
     if hours:
         return f"{hours}h"
     return f"{remainder // 60}m"
+
+
+def _active_reset_credits(
+    credits: tuple[CodexResetCredit, ...], now: int
+) -> tuple[CodexResetCredit, ...]:
+    return tuple(
+        sorted(
+            (c for c in credits if c.status == "available" and c.expires_at > now),
+            key=lambda c: c.expires_at,
+        )
+    )
+
+
+def _format_credit_expiry(ts: int, tz: tzinfo | None = None) -> str:
+    try:
+        expiry = datetime.fromtimestamp(ts, UTC).astimezone(tz)
+    except (OverflowError, OSError, ValueError):
+        return "expiry outside calendar range"
+    return expiry.strftime("%Y-%m-%d %H:%M %Z")
 
 
 def _warning(remaining: int) -> str:
@@ -724,6 +801,7 @@ def save_codex_cache(path: Path, usage: CodexUsage) -> None:
             "weekly": _window_to_dict(usage.weekly),
             "fetched_at": usage.fetched_at,
             "plan": usage.plan,
+            "reset_credits": [asdict(credit) for credit in usage.reset_credits],
         },
     )
 
@@ -734,7 +812,12 @@ def load_codex_cache(path: Path) -> CodexUsage | None:
         weekly = _window_from_dict(raw["weekly"], "Codex weekly")
         if weekly is None or weekly.resets_at is None:
             return None
-        return CodexUsage(weekly, int(raw["fetched_at"]), str(raw.get("plan", "")))
+        return CodexUsage(
+            weekly,
+            int(raw["fetched_at"]),
+            str(raw.get("plan", "")),
+            _parse_reset_credits(raw.get("reset_credits"), cached=True),
+        )
     except (OSError, KeyError, TypeError, ValueError):
         return None
 
@@ -2329,6 +2412,11 @@ def collect_usage(force: bool, state_dir: Path, now: int) -> list[UsageRow]:
                 window_of(usage) if usage is not None else None,
                 stale,
                 error,
+                reset_credits=(
+                    _active_reset_credits(usage.reset_credits, now)
+                    if name == "codex" and usage is not None
+                    else ()
+                ),
             )
         )
         if (
@@ -2777,6 +2865,17 @@ def usage_plan_state(row: UsageRow, now: int) -> str:
     ):
         return "unknown"
     remaining = max(0, min(100, window.remaining_percent))
+    if remaining > 0 and row.reset_credits:
+        earliest = next(
+            (
+                credit
+                for credit in _active_reset_credits(row.reset_credits, now)
+                if credit.reset_type == "codexRateLimits"
+            ),
+            None,
+        )
+        if earliest is not None and earliest.expires_at < window.resets_at:
+            window = replace(window, resets_at=earliest.expires_at)
     health = _lane_health(window, now)
     if (
         remaining > 0
@@ -2858,6 +2957,14 @@ def usage_command(argv: list[str], now: int | None = None) -> int:
         print("ag usage: no state dir", file=sys.stderr)
         return 1
     rows = collect_usage(args.refresh, state_dir, now)
+    codex_credits = next(
+        (
+            _active_reset_credits(row.reset_credits, now)
+            for row in rows
+            if row.name == "codex"
+        ),
+        (),
+    )
     pace = None
     fable_anomaly = None
     if args.plan:
@@ -2880,6 +2987,20 @@ def usage_command(argv: list[str], now: int | None = None) -> int:
             }
             if args.plan:
                 provider["state"] = usage_plan_state(row, now)
+            if row.name == "codex":
+                provider["available_reset_credits"] = len(codex_credits)
+                provider["next_reset_credit_expires_at"] = (
+                    codex_credits[0].expires_at if codex_credits else None
+                )
+                provider["reset_credits"] = [
+                    {
+                        "expires_at": credit.expires_at,
+                        "granted_at": credit.granted_at,
+                        "reset_type": credit.reset_type,
+                        "title": credit.title,
+                    }
+                    for credit in codex_credits
+                ]
             providers[row.name] = provider
         payload = {"providers": providers}
         if pace is not None:
@@ -2898,11 +3019,21 @@ def usage_command(argv: list[str], now: int | None = None) -> int:
             else:
                 detail = f" ({row.error})" if row.error else ""
                 line = f"{row.label} n/a{detail}"
+            if row.name == "codex" and codex_credits:
+                count = len(codex_credits)
+                noun = "reset" if count == 1 else "resets"
+                countdown = _countdown(codex_credits[0].expires_at, now)
+                line += f" · {count} banked {noun} (next {countdown})"
             if state is not None:
                 line += f" [{state}]"
                 if row.error:
                     line += f" ({row.error})"
             print(line)
+        if codex_credits:
+            expiries = ", ".join(
+                _format_credit_expiry(credit.expires_at) for credit in codex_credits
+            )
+            print(f"Codex banked resets ({len(codex_credits)}): {expiries}")
         if pace is not None:
             secondary_exhausted = (
                 pace.overall_ahead_of_fable is True

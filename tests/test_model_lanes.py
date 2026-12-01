@@ -37,6 +37,76 @@ class CodexParseTests(unittest.TestCase):
         self.assertEqual(usage.weekly.resets_at, 1_787_201_523)
         self.assertEqual(usage.plan, "pro")
 
+    def test_parses_available_reset_credits_and_ignores_malformed_entries(self) -> None:
+        payload = {
+            "rateLimits": {
+                "primary": {
+                    "usedPercent": 11,
+                    "windowDurationMins": 10_080,
+                    "resetsAt": NOW + 6 * 86_400,
+                },
+                "planType": "pro",
+            },
+            "rateLimitResetCredits": {
+                "availableCount": 99,
+                "credits": [
+                    {
+                        "id": None,
+                        "description": "Not part of normalized quota",
+                        "expiresAt": NOW + 2_000,
+                        "grantedAt": NOW - 10.5,
+                        "status": "AVAILABLE",
+                        "resetType": "otherResetType",
+                        "title": "Another reset",
+                    },
+                    {
+                        "expiresAt": NOW + 1_000.5,
+                        "grantedAt": True,
+                        "status": "available",
+                        "resetType": "",
+                        "title": 10,
+                    },
+                    {"expiresAt": NOW + 900, "status": "used"},
+                    {"expiresAt": NOW + 800},
+                    "not a credit",
+                    *[
+                        {"expiresAt": value, "status": "available"}
+                        for value in (None, True, 0, -1, "10", float("inf"), float("nan"))
+                    ],
+                ],
+            },
+        }
+
+        usage = quota.parse_codex_usage(payload, fetched_at=NOW)
+
+        self.assertEqual(usage.weekly, window(11, 89, 6 * 86_400))
+        self.assertEqual(
+            usage.reset_credits,
+            (
+                quota.CodexResetCredit(NOW + 1_000),
+                quota.CodexResetCredit(
+                    NOW + 2_000, NOW - 11, "available", "otherResetType", "Another reset"
+                ),
+            ),
+        )
+
+    def test_reset_credit_bank_is_optional(self) -> None:
+        payload = {
+            "rateLimits": {
+                "primary": {
+                    "usedPercent": 11,
+                    "windowDurationMins": 10_080,
+                    "resetsAt": NOW + 6 * 86_400,
+                },
+            },
+        }
+        self.assertEqual(quota.parse_codex_usage(payload, NOW).reset_credits, ())
+        for bank in (None, [], "invalid", {}, {"credits": {}}):
+            with self.subTest(bank=bank):
+                payload["rateLimitResetCredits"] = bank
+                usage = quota.parse_codex_usage(payload, NOW)
+                self.assertEqual(usage.reset_credits, ())
+
     def test_selects_weekly_window_by_duration_not_position(self) -> None:
         payload = {
             "rateLimits": {
@@ -211,12 +281,70 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(quota.load_codex_cache(codex_path), codex)
             self.assertEqual(quota.load_claude_cache(claude_path), claude)
 
+        self.assertEqual(codex_raw.pop("reset_credits"), [])
         self.assertEqual(set(codex_raw), {"weekly", "fetched_at", "plan"})
         self.assertEqual(
             set(claude_raw),
             {"weekly", "session", "sonnet", "fetched_at", "source_stale"},
         )
         self.assertNotIn("access_token", json.dumps(claude_raw).lower())
+
+
+    def test_codex_cache_round_trips_and_ignores_bad_reset_credits(self) -> None:
+        credit = quota.CodexResetCredit(NOW + 3_600, NOW - 3_600)
+        codex = quota.CodexUsage(window(11, 89, 6 * 86_400), NOW, "pro", (credit,))
+        expected = {
+            "expires_at": NOW + 3_600,
+            "granted_at": NOW - 3_600,
+            "status": "available",
+            "reset_type": "codexRateLimits",
+            "title": "Full reset",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / quota.CODEX_CACHE_FILENAME
+            quota.save_codex_cache(path, codex)
+            self.assertEqual(quota.load_codex_cache(path), codex)
+            raw = json.loads(path.read_text())
+            self.assertEqual(raw["reset_credits"], [expected])
+
+            raw["reset_credits"] = [
+                None,
+                {**expected, "expires_at": float("inf")},
+                {**expected, "expires_at": True},
+                {**expected, "status": False},
+                {"status": "available"},
+                {**expected, "description": "Not cached"},
+            ]
+            path.write_text(json.dumps(raw))
+            self.assertEqual(quota.load_codex_cache(path), codex)
+
+            for invalid_bank in (None, {}, "invalid"):
+                with self.subTest(invalid_bank=invalid_bank):
+                    raw["reset_credits"] = invalid_bank
+                    path.write_text(json.dumps(raw))
+                    self.assertEqual(
+                        quota.load_codex_cache(path),
+                        quota.CodexUsage(codex.weekly, NOW, "pro"),
+                    )
+
+    def test_loads_legacy_codex_cache_without_reset_credits(self) -> None:
+        weekly = window(11, 89, 6 * 86_400)
+        raw = {
+            "weekly": {
+                "used_percent": 11,
+                "remaining_percent": 89,
+                "resets_at": weekly.resets_at,
+            },
+            "fetched_at": NOW,
+            "plan": "pro",
+        }
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / quota.CODEX_CACHE_FILENAME
+            path.write_text(json.dumps(raw))
+
+            self.assertEqual(
+                quota.load_codex_cache(path), quota.CodexUsage(weekly, NOW, "pro")
+            )
 
 
 class ClaudeQueryTests(unittest.TestCase):
