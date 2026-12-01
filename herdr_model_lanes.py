@@ -25,11 +25,13 @@ import tempfile
 import threading
 import time
 import tomllib
-from collections.abc import Iterator
+from collections import deque
+from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, tzinfo
 from pathlib import Path
+from typing import BinaryIO, NoReturn
 
 import antigravity_usage
 import cursor_usage
@@ -62,6 +64,7 @@ TOKEN_OTHER_NAME = "model_quota_other"
 TOKEN_NAMES = (TOKEN_LEGACY_NAME, TOKEN_CORE_NAME, TOKEN_OTHER_NAME)
 TOKEN_TTL_MS = 2 * 60 * 60 * 1000
 CODEX_CACHE_FILENAME = "codex-quota.json"
+CODEX_RESET_HISTORY_FILENAME = "codex-reset-history.jsonl"
 CLAUDE_CACHE_FILENAME = "claude-quota.json"
 CLAUDE_MAIN_PROFILE_DIRNAME = ".claude-account6"
 CLAUDE_MAIN_PROFILES_DIRNAME = "profiles"
@@ -794,6 +797,134 @@ def _save_json(path: Path, payload: dict) -> None:
         raise
 
 
+def _open_codex_reset_history(
+    path: Path, *, append: bool = False, create: bool = False
+) -> BinaryIO:
+    flags = os.O_NOFOLLOW | os.O_NONBLOCK
+    flags |= (os.O_RDWR | os.O_APPEND) if append else os.O_RDONLY
+    if create:
+        flags |= os.O_CREAT
+    fd = os.open(path, flags, 0o600)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("Codex reset history is not a regular file")
+        return os.fdopen(fd, "a+b" if append else "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _reject_json_constant(value: str) -> NoReturn:
+    raise ValueError(f"{value!r} is not a JSON value")
+
+
+def _codex_reset_history_objects(handle: BinaryIO) -> Iterator[dict]:
+    for line in handle:
+        try:
+            entry = json.loads(line.decode("utf-8"), parse_constant=_reject_json_constant)
+        except (ValueError, RecursionError):
+            continue
+        if isinstance(entry, dict):
+            yield entry
+
+
+def load_codex_reset_history(path: Path, *, limit: int | None = None) -> list[dict]:
+    """Read valid history objects in file order, optionally keeping only the newest."""
+    if limit is not None and limit <= 0:
+        return []
+    try:
+        with _open_codex_reset_history(path) as handle:
+            entries = _codex_reset_history_objects(handle)
+            return list(entries if limit is None else deque(entries, maxlen=limit))
+    except OSError:
+        return []
+
+
+_ResetCreditSignature = tuple[int, int | None, str, str]
+
+
+def _sorted_reset_signatures(
+    credits: Iterable[_ResetCreditSignature],
+) -> tuple[_ResetCreditSignature, ...]:
+    return tuple(
+        sorted(credits, key=lambda c: (c[0], c[1] is not None, c[1] or 0, c[2], c[3]))
+    )
+
+
+def _stored_reset_signature(credits: object) -> tuple[_ResetCreditSignature, ...] | None:
+    if not isinstance(credits, list):
+        return None
+    signature = []
+    for credit in credits:
+        if not isinstance(credit, dict):
+            return None
+        expires_at = credit.get("expires_at")
+        granted_at = credit.get("granted_at")
+        reset_type = credit.get("reset_type")
+        title = credit.get("title")
+        if (
+            type(expires_at) is not int
+            or (granted_at is not None and type(granted_at) is not int)
+            or not isinstance(reset_type, str)
+            or not isinstance(title, str)
+        ):
+            return None
+        signature.append((expires_at, granted_at, reset_type, title))
+    return _sorted_reset_signatures(signature)
+
+
+def _append_codex_reset_history(path: Path, usage: CodexUsage) -> None:
+    now = usage.fetched_at
+    current = _sorted_reset_signatures(
+        (c.expires_at, c.granted_at, c.reset_type, c.title)
+        for c in _active_reset_credits(usage.reset_credits, now)
+    )
+    try:
+        with _open_codex_reset_history(path, append=True, create=bool(current)) as handle:
+            # Compare and append under one lock, including for direct cache writers.
+            fcntl.flock(handle.fileno(), fcntl.LOCK_EX)
+            handle.seek(0)
+            previous: tuple[_ResetCreditSignature, ...] = ()
+            for entry in _codex_reset_history_objects(handle):
+                signature = _stored_reset_signature(entry.get("credits"))
+                if signature is not None:
+                    previous = signature
+            if current == previous:
+                return
+
+            current_expiries = {credit[0] for credit in current}
+            previous_expiries = {credit[0] for credit in previous}
+            removed = sorted(previous_expiries - current_expiries)
+            entry = {
+                "observed_at": now,
+                "available_count": len(current),
+                "next_expires_at": current[0][0] if current else None,
+                "added_expiries": sorted(current_expiries - previous_expiries),
+                "expired_expiries": [expiry for expiry in removed if expiry <= now],
+                "consumed_or_removed_expiries": [expiry for expiry in removed if expiry > now],
+                "credits": [
+                    {
+                        "expires_at": expires_at,
+                        "granted_at": granted_at,
+                        "reset_type": reset_type,
+                        "title": title,
+                    }
+                    for expires_at, granted_at, reset_type, title in current
+                ],
+            }
+            # Preserve a truncated final line, but start the new object on its own line.
+            prefix = b""
+            if handle.tell():
+                handle.seek(-1, os.SEEK_END)
+                if handle.read(1) != b"\n":
+                    prefix = b"\n"
+            payload = json.dumps(entry, separators=(",", ":")).encode("utf-8")
+            handle.write(prefix + payload + b"\n")
+    except OSError:
+        # History is best-effort; the quota cache has already been saved.
+        pass
+
+
 def save_codex_cache(path: Path, usage: CodexUsage) -> None:
     _save_json(
         path,
@@ -804,6 +935,7 @@ def save_codex_cache(path: Path, usage: CodexUsage) -> None:
             "reset_credits": [asdict(credit) for credit in usage.reset_credits],
         },
     )
+    _append_codex_reset_history(path.with_name(CODEX_RESET_HISTORY_FILENAME), usage)
 
 
 def load_codex_cache(path: Path) -> CodexUsage | None:

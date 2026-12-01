@@ -1,5 +1,6 @@
 import json
 import multiprocessing
+import stat
 import sys
 import tempfile
 import tomllib
@@ -345,6 +346,119 @@ class CacheTests(unittest.TestCase):
             self.assertEqual(
                 quota.load_codex_cache(path), quota.CodexUsage(weekly, NOW, "pro")
             )
+
+
+class CodexResetHistoryTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.cache = Path(directory) / quota.CODEX_CACHE_FILENAME
+        self.history = self.cache.with_name(quota.CODEX_RESET_HISTORY_FILENAME)
+
+    def save(self, *credits: quota.CodexResetCredit, now: int = NOW) -> None:
+        quota.save_codex_cache(
+            self.cache, quota.CodexUsage(window(11, 89, 10_000), now, "pro", credits)
+        )
+
+    def test_first_active_snapshot_and_unchanged_repeat(self) -> None:
+        later = quota.CodexResetCredit(NOW + 200, NOW - 60)
+        undated = quota.CodexResetCredit(NOW + 100)
+        dated = quota.CodexResetCredit(NOW + 100, NOW - 120)
+        inactive = quota.CodexResetCredit(NOW + 300, status="used")
+        expired = quota.CodexResetCredit(NOW)
+        self.save(later, dated, inactive, undated, expired)
+        self.assertEqual(self.history.name, "codex-reset-history.jsonl")
+        self.assertEqual(stat.S_IMODE(self.history.stat().st_mode), 0o600)
+        self.assertEqual(
+            quota.load_codex_reset_history(self.history),
+            [
+                {
+                    "observed_at": NOW,
+                    "available_count": 3,
+                    "next_expires_at": NOW + 100,
+                    "added_expiries": [NOW + 100, NOW + 200],
+                    "expired_expiries": [],
+                    "consumed_or_removed_expiries": [],
+                    "credits": [
+                        {
+                            "expires_at": credit.expires_at,
+                            "granted_at": credit.granted_at,
+                            "reset_type": credit.reset_type,
+                            "title": credit.title,
+                        }
+                        for credit in (undated, dated, later)
+                    ],
+                }
+            ],
+        )
+        first = self.history.read_bytes()
+        self.assertEqual(len(first.splitlines()), 1)
+        self.save(undated, later, dated, now=NOW + 1)
+        self.assertEqual(self.history.read_bytes(), first)
+
+    def test_empty_only_bank_does_not_create_history(self) -> None:
+        self.save()
+        self.save(quota.CodexResetCredit(NOW), now=NOW + 1)
+        self.assertFalse(self.history.exists())
+        self.assertEqual(quota.load_codex_reset_history(self.history), [])
+
+    def test_grant_expiry_and_early_removal(self) -> None:
+        first = quota.CodexResetCredit(NOW + 10)
+        second = quota.CodexResetCredit(NOW + 100)
+        self.save(first)
+        self.save(first, second, now=NOW + 1)
+        self.save(first, second, now=first.expires_at)
+        self.save(now=NOW + 20)
+        self.save(now=second.expires_at)
+        entries = quota.load_codex_reset_history(self.history)
+        self.assertEqual(len(entries), 4)
+        self.assertEqual(entries[1]["added_expiries"], [second.expires_at])
+        self.assertEqual(entries[2]["expired_expiries"], [first.expires_at])
+        self.assertEqual(entries[2]["consumed_or_removed_expiries"], [])
+        self.assertEqual(entries[2]["next_expires_at"], second.expires_at)
+        self.assertEqual(entries[3]["expired_expiries"], [])
+        self.assertEqual(entries[3]["consumed_or_removed_expiries"], [second.expires_at])
+        self.assertEqual(entries[3]["available_count"], 0)
+        self.assertIsNone(entries[3]["next_expires_at"])
+        self.assertEqual(entries[3]["credits"], [])
+
+    def test_metadata_change_with_same_expiry_is_logged(self) -> None:
+        self.save(quota.CodexResetCredit(NOW + 100))
+        corrected = quota.CodexResetCredit(NOW + 100, title="Corrected title")
+        self.save(corrected, now=NOW + 1)
+        self.save(corrected, now=NOW + 2)
+        entries = quota.load_codex_reset_history(self.history)
+        self.assertEqual(len(entries), 2)
+        self.assertEqual(entries[-1]["credits"][0]["title"], corrected.title)
+        self.assertEqual(entries[-1]["added_expiries"], [])
+        self.assertEqual(entries[-1]["expired_expiries"], [])
+        self.assertEqual(entries[-1]["consumed_or_removed_expiries"], [])
+
+    def test_reader_and_writer_recover_from_malformed_trailing_lines(self) -> None:
+        credit = quota.CodexResetCredit(NOW + 100)
+        self.save(credit)
+        initial = quota.load_codex_reset_history(self.history)
+        with self.history.open("ab") as handle:
+            handle.write(b'\n[]\nnull\n{"bad":NaN}\n{"credits":"invalid"}\n\xff\n{"trunc')
+        damaged = self.history.read_bytes()
+        objects = initial + [{"credits": "invalid"}]
+        self.assertEqual(quota.load_codex_reset_history(self.history), objects)
+        self.save(credit, now=NOW + 1)
+        self.assertEqual(self.history.read_bytes(), damaged)
+        self.save(now=NOW + 2)
+        self.assertTrue(self.history.read_bytes().startswith(damaged + b"\n"))
+        entries = quota.load_codex_reset_history(self.history)
+        self.assertEqual(len(entries), 3)
+        self.assertEqual(entries[:-1], objects)
+        self.assertEqual(entries[-1]["consumed_or_removed_expiries"], [credit.expires_at])
+        self.assertEqual(quota.load_codex_reset_history(self.history, limit=2), entries[-2:])
+        self.assertEqual(quota.load_codex_reset_history(self.history, limit=0), [])
+
+    def test_unusable_history_does_not_block_cache_write(self) -> None:
+        self.history.mkdir()
+        credit = quota.CodexResetCredit(NOW + 100)
+        self.save(credit)
+        self.assertEqual(quota.load_codex_reset_history(self.history), [])
+        self.assertEqual(quota.load_codex_cache(self.cache).reset_credits, (credit,))
 
 
 class ClaudeQueryTests(unittest.TestCase):
