@@ -282,6 +282,39 @@ includes `recommendation`.
 Kill rule: if Herdr's plugin action log shows no `route` invocation in the
 two weeks after landing, delete the route action.
 
+### Manual Gemini web app meter
+
+If you're authorized to use the consumer Gemini web app, verify the active
+account on its official usage page and enter only the displayed percentages
+**used** (integers from 0 to 100), reset times, and extra-usage setting
+(`off`, `on`, or `unknown`). Replace these example values with your reading:
+
+```sh
+ag gemini-app record --current-used 17 --weekly-used 42 \
+  --current-reset 2026-07-13T14:00:00-04:00 --weekly-reset 2026-07-14T12:00:00-04:00 \
+  --extra-usage off --observed-at 2026-07-13T12:00:00-04:00
+```
+
+Use ISO-8601 timestamps with an explicit offset (`Z` also works). Observation
+time defaults to now and may be up to 60 seconds ahead. Resets must follow the
+observation and be within 5 hours and 7 days respectively, with a 5-minute
+tolerance. Don't submit account details, secrets, or page content.
+
+The meter stores up to 128 observations in `gemini-app/gemini-app-usage.json`
+inside the plugin state directory. The `gemini-app/` directory is mode `0700`;
+its cache and lock files are `0600`. `ag gemini-app` shows the latest reading
+with local times and UTC offsets. `ag gemini-app --json` and
+`ag gemini-app history --json` use UTC; history is oldest first. A reading is
+stale after 60 minutes and each window becomes unknown at its reset. Neither
+historical values nor paid extra usage count toward baseline headroom.
+
+A recorded meter adds a separate Gemini web app line (or `gemini_app` JSON
+object) to `ag usage`, including `--plan`. A corrupt cache shows as unavailable
+with unknown headroom. Even with `--refresh`, the app meter only reads that
+cache. It's not the Antigravity Gemini bucket, isn't shown in the sidebar, and
+never routes or launches work. A near-reset headroom hint is only for existing
+authorized public or synthetic app work, not a reason to start work.
+
 ## Installation
 
 Requirements for this checkout: Python 3.11+, Herdr 0.9.5+, and `codex` on `PATH`.
