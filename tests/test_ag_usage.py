@@ -1697,3 +1697,55 @@ class ClaudeMainPaceTests(HermeticUsageTests):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+def test_usage_help_and_invalid_flag_leave_provider_modules_unloaded() -> None:
+    import subprocess
+    import sys
+
+    probe = """\
+import sys
+import herdr_model_lanes as quota
+
+providers = {'antigravity_usage', 'cursor_usage', 'gemini_app_usage',
+             'glm_usage', 'kimi_usage'}
+assert not providers.intersection(sys.modules), providers.intersection(sys.modules)
+code = quota.main(['ag', 'usage', sys.argv[1]])
+assert not providers.intersection(sys.modules), providers.intersection(sys.modules)
+raise SystemExit(code)
+"""
+    usage_line = b"usage: ag usage [-h] [--json] [--refresh] [--plan]\n"
+    help_text = b"""usage: ag usage [-h] [--json] [--refresh] [--plan]
+
+Print one row per configured provider with remaining percentage and reset
+time. Providers: Codex, Claude, Grok, GLM, Antigravity, Kimi Code, Cursor. A
+failed provider shows n/a with its error; the exit code is nonzero only if
+every provider fails. --plan marks each row unknown, conserve, on_pace, or
+surplus. For surplus, work down the ready, verifiable job list; do not create
+work for quota alone. Capacity is not demand.
+
+options:
+  -h, --help  show this help message and exit
+  --json      Emit a stable machine-readable object instead of rows
+  --refresh   Bypass each reader's cache and query the provider now
+  --plan      Add planning states and a quota-capacity recommendation
+"""
+    for flag, code, stdout, stderr in (
+        ("--help", 0, help_text, b""),
+        (
+            "--bogus",
+            2,
+            b"",
+            usage_line + b"ag usage: error: unrecognized arguments: --bogus\n",
+        ),
+    ):
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", probe, flag],
+            cwd=Path(__file__).resolve().parents[1],
+            env={**os.environ, "COLUMNS": "80"},
+            capture_output=True,
+            check=False,
+        )
+        assert result.returncode == code, result.stderr
+        assert result.stdout == stdout
+        assert result.stderr == stderr

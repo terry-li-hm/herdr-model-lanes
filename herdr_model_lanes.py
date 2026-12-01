@@ -11,6 +11,47 @@ credentials.
 from __future__ import annotations
 
 import argparse
+import sys
+
+
+def _usage_parser(*, add_help: bool = True) -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        prog="ag usage",
+        description=(
+            "Print one row per configured provider with remaining percentage "
+            "and reset time. Providers: Codex, Claude, Grok, GLM, Antigravity, "
+            "Kimi Code, Cursor. A failed provider shows n/a with its error; the "
+            "exit code is nonzero only if every provider fails. --plan marks "
+            "each row unknown, conserve, on_pace, or surplus. For surplus, "
+            "work down the ready, verifiable job list; do not create work for "
+            "quota alone. Capacity is not demand."
+        ),
+        add_help=add_help,
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        dest="json_mode",
+        help="Emit a stable machine-readable object instead of rows",
+    )
+    parser.add_argument(
+        "--refresh",
+        action="store_true",
+        help="Bypass each reader's cache and query the provider now",
+    )
+    parser.add_argument(
+        "--plan",
+        action="store_true",
+        help="Add planning states and a quota-capacity recommendation",
+    )
+    return parser
+
+
+# The script can handle help and argument errors before loading the runtime.
+_usage_args = None
+if __name__ == "__main__" and sys.argv[1:3] == ["ag", "usage"]:
+    _usage_args = _usage_parser().parse_args(sys.argv[3:])
+
 import fcntl
 import json
 import math
@@ -20,7 +61,6 @@ import select
 import shlex
 import stat
 import subprocess
-import sys
 import tempfile
 import threading
 import time
@@ -30,14 +70,17 @@ from collections.abc import Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, tzinfo
+from importlib import import_module
 from pathlib import Path
 from typing import BinaryIO, NoReturn
 
-import antigravity_usage
-import cursor_usage
-import gemini_app_usage
-import glm_usage
-import kimi_usage
+_PROVIDER_USAGE_MODULES = {
+    "antigravity_usage",
+    "cursor_usage",
+    "gemini_app_usage",
+    "glm_usage",
+    "kimi_usage",
+}
 
 WEEKLY_WINDOW_MINS = 10_080
 WEEKLY_TOLERANCE_MINS = 240
@@ -106,6 +149,19 @@ LANE_EXECUTABLES = {
 UNSET = object()
 SIDEBAR_MAX_WIDTH = 36
 NON_SUBSCRIPTION_PLAN_MARKERS = ("api", "payg", "usage", "trial")
+
+
+def _provider_usage_module(name: str):
+    # Internal lookups do not invoke module __getattr__; honor patched attributes.
+    if name in globals():
+        return globals()[name]
+    return import_module(name)
+
+
+def __getattr__(name: str):
+    if name in _PROVIDER_USAGE_MODULES:
+        return _provider_usage_module(name)
+    raise AttributeError(f"module {__name__!r} has no attribute {name!r}")
 
 
 class QuotaError(Exception):
@@ -2618,7 +2674,7 @@ def collect_usage(force: bool, state_dir: Path, now: int) -> list[UsageRow]:
         (
             "glm",
             "GLM 5h (Gl)",
-            glm_usage.key_available,
+            _provider_usage_module("glm_usage").key_available,
             _refresh_glm,
             GLM_CACHE_FILENAME,
             lambda usage: usage.five_hour,
@@ -2627,7 +2683,7 @@ def collect_usage(force: bool, state_dir: Path, now: int) -> list[UsageRow]:
         (
             "antigravity",
             "Antigravity Gemini (Ag)",
-            antigravity_usage.probe_available,
+            _provider_usage_module("antigravity_usage").probe_available,
             _refresh_antigravity,
             ANTIGRAVITY_CACHE_FILENAME,
             lambda usage: usage.gemini,
@@ -2636,7 +2692,7 @@ def collect_usage(force: bool, state_dir: Path, now: int) -> list[UsageRow]:
         (
             "kimi",
             "Kimi coding (Km)",
-            kimi_usage.key_available,
+            _provider_usage_module("kimi_usage").key_available,
             _refresh_kimi,
             KIMI_CACHE_FILENAME,
             lambda usage: usage.coding,
@@ -2645,7 +2701,7 @@ def collect_usage(force: bool, state_dir: Path, now: int) -> list[UsageRow]:
         (
             "cursor",
             "Cursor monthly (Cu)",
-            cursor_usage.key_available,
+            _provider_usage_module("cursor_usage").key_available,
             _refresh_cursor,
             CURSOR_CACHE_FILENAME,
             lambda usage: usage.monthly,
@@ -3166,46 +3222,12 @@ def _usage_recommendation(rows: list[UsageRow], now: int) -> str:
     return "quota state unavailable; do not make a quota-driven decision"
 
 
-def _usage_parser(*, add_help: bool = True) -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(
-        prog="ag usage",
-        description=(
-            "Print one row per configured provider with remaining percentage "
-            "and reset time. Providers: Codex, Claude, Grok, GLM, Antigravity, "
-            "Kimi Code, Cursor. A failed provider shows n/a with its error; the "
-            "exit code is nonzero only if every provider fails. --plan marks "
-            "each row unknown, conserve, on_pace, or surplus. For surplus, "
-            "work down the ready, verifiable job list; do not create work for "
-            "quota alone. Capacity is not demand."
-        ),
-        add_help=add_help,
-    )
-    parser.add_argument(
-        "--json",
-        action="store_true",
-        dest="json_mode",
-        help="Emit a stable machine-readable object instead of rows",
-    )
-    parser.add_argument(
-        "--refresh",
-        action="store_true",
-        help="Bypass each reader's cache and query the provider now",
-    )
-    parser.add_argument(
-        "--plan",
-        action="store_true",
-        help="Add planning states and a quota-capacity recommendation",
-    )
-    return parser
-
-
 def usage_command(argv: list[str], now: int | None = None) -> int:
     """``ag usage [--json] [--refresh] [--plan]``: provider quota rows."""
-    parser = _usage_parser()
-    try:
-        args = parser.parse_args(argv)
-    except SystemExit as exc:
-        return int(exc.code or 0)
+    return _run_usage(_usage_parser().parse_args(argv), now=now)
+
+
+def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
     app_now = time.time() if now is None else now
     if now is None:
         now = int(app_now)
@@ -3215,7 +3237,8 @@ def usage_command(argv: list[str], now: int | None = None) -> int:
         print("ag usage: no state dir", file=sys.stderr)
         return 1
     rows = collect_usage(args.refresh, state_dir, now)
-    app_report = gemini_app_usage.usage_report(state_dir, app_now, plan=args.plan)
+    app_usage = _provider_usage_module("gemini_app_usage")
+    app_report = app_usage.usage_report(state_dir, app_now, plan=args.plan)
     codex_credits = next(
         (
             _active_reset_credits(row.reset_credits, now)
@@ -3308,7 +3331,7 @@ def usage_command(argv: list[str], now: int | None = None) -> int:
                 print(line)
             print(_usage_recommendation(rows, now))
         if app_report is not None:
-            print(gemini_app_usage.format_report(app_report))
+            print(app_usage.format_report(app_report))
     if all(row.window is None for row in rows):
         return 1
     return 0
@@ -3323,10 +3346,15 @@ def ag_command(
 ) -> int:
     """Dispatch the lane picker or a usage command."""
     if argv[:1] == ["usage"]:
-        return usage_command(argv[1:], now=now)
+        try:
+            return usage_command(argv[1:], now=now)
+        except SystemExit as exc:
+            return int(exc.code or 0)
     if argv[:1] == ["gemini-app"]:
         _ensure_ag_state_dir()
-        return gemini_app_usage.command(argv[1:], state_dir_from_env(), now=now)
+        return _provider_usage_module("gemini_app_usage").command(
+            argv[1:], state_dir_from_env(), now=now
+        )
     parser = _ag_parser()
     try:
         args = parser.parse_args(argv)
@@ -3414,10 +3442,12 @@ def _cmd_refresh(force: bool) -> int:
     refresh(
         force=force,
         include_grok=include_grok,
-        include_glm=glm_usage.key_available(),
-        include_antigravity=antigravity_usage.probe_available(),
-        include_kimi=kimi_usage.key_available(),
-        include_cursor=cursor_usage.key_available(),
+        include_glm=_provider_usage_module("glm_usage").key_available(),
+        include_antigravity=_provider_usage_module(
+            "antigravity_usage"
+        ).probe_available(),
+        include_kimi=_provider_usage_module("kimi_usage").key_available(),
+        include_cursor=_provider_usage_module("cursor_usage").key_available(),
     )
     return 0
 
@@ -3453,4 +3483,6 @@ def main(argv: list[str]) -> int:
 
 
 if __name__ == "__main__":
+    if _usage_args is not None:
+        sys.exit(_run_usage(_usage_args))
     sys.exit(main(sys.argv[1:]))
