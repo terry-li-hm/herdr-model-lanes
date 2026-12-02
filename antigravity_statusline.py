@@ -10,8 +10,10 @@ third-party (``3p``, Claude/GPT) buckets, the tightest of those, into the
 plugin state directory as ``antigravity-quota.json``, the cache
 ``herdr_model_lanes.load_antigravity_cache`` reads. Every other input
 field — ``session_id``, ``model``, ``workspace``/``cwd``, transcript paths
-— is used only to render a status line and is never persisted. The
-transcript file is never read; only its modification time is checked.
+— is used only to render a status line. The rendered line is cached per
+agent process for the render window under ``render-cache``; nothing else
+is persisted. The transcript file is never read; only its modification
+time is checked.
 
 The CLI re-renders the status line on a timer, and a timer run in an idle
 session carries the buckets from that session's last API response, however
@@ -64,6 +66,8 @@ only when no downstream ran or the downstream failed.
 
 from __future__ import annotations
 
+import codecs
+import io
 import json
 import math
 import os
@@ -912,6 +916,70 @@ def render_status_line(
     return join(segments, separator, color)
 
 
+def _prune_render_cache(directory: Path, now: int) -> None:
+    cutoff = now - 3600
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            try:
+                if not entry.is_file(follow_symlinks=False):
+                    continue
+                if entry.stat(follow_symlinks=False).st_mtime < cutoff:
+                    os.unlink(entry.path)
+                    continue
+                with open(entry.path, "rb") as handle:
+                    stamp = handle.readline(32)
+                if stamp.endswith(b"\n") and int(stamp) < cutoff:
+                    os.unlink(entry.path)
+            except (OSError, ValueError):
+                pass
+
+
+def _save_render_cache(path: Path, output: bytes) -> None:
+    directory = path.parent
+    if directory.name != "render-cache" or directory.is_symlink():
+        return
+    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
+    stamp = int(time.time())
+    temp_name = None
+    try:
+        with tempfile.NamedTemporaryFile(dir=directory, delete=False) as handle:
+            temp_name = handle.name
+            os.fchmod(handle.fileno(), 0o600)
+            handle.write(f"{stamp}\n".encode("ascii"))
+            handle.write(output)
+        os.replace(temp_name, path)
+        temp_name = None
+    finally:
+        if temp_name is not None:
+            os.unlink(temp_name)
+    _prune_render_cache(directory, stamp)
+
+
+def print_and_cache_render(line: str, cache_path: str) -> None:
+    """Print normally, then best-effort cache the exact stdout bytes."""
+    stdout = sys.stdout
+    output = None
+    if isinstance(stdout, io.TextIOWrapper):
+        try:
+            codec = codecs.lookup(stdout.encoding)
+            encoder = codec.incrementalencoder(stdout.errors)
+            if codec.name in {"utf-16", "utf-32"} and not (
+                stdout.seekable() and stdout.tell() == 0
+            ):
+                # TextIOWrapper skips those BOMs on a pipe or an append.
+                encoder.setstate(0)
+            output = encoder.encode(line) + encoder.encode("\n")
+        except (OSError, ValueError, LookupError):
+            pass
+    print(line)
+    if output is not None:
+        stdout.flush()
+        try:
+            _save_render_cache(Path(cache_path), output)
+        except (OSError, ValueError):
+            pass
+
+
 def run_downstream(argv: list[str], stdin_bytes: bytes) -> bool:
     """Forward stdin to argv without a shell; pass stdout through on success."""
     if not argv:
@@ -993,7 +1061,12 @@ def main(argv: list[str] | None = None) -> int:
                 )
         if downstream and run_downstream(downstream, stdin_bytes):
             return 0
-        print(render_status_line(document, windows, now))
+        line = render_status_line(document, windows, now)
+        cache_path = os.environ.get("MODEL_LANES_RENDER_CACHE") if not argv else None
+        if cache_path:
+            print_and_cache_render(line, cache_path)
+        else:
+            print(line)
         return 0
     except StatuslineError as exc:
         print(f"antigravity statusline error: {exc}", file=sys.stderr)

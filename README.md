@@ -31,14 +31,13 @@ collector. Configure Claude Code's `statusLine` command to
 `bin/claude-statusline` (or `python3 claude_statusline.py`); any command
 placed after `--` in that setting receives the original stdin JSON with
 its stdout preserved, so an existing status-line script keeps working.
-The collector reads at most 1 MiB of the status-line JSON and persists only
-`captured_at` plus the normalized `five_hour` and `seven_day` windows
+The collector reads at most 1 MiB of the status-line JSON. Its quota cache
+stores only `captured_at` plus the normalized `five_hour` and `seven_day` windows
 (the documented `used_percentage` normalized to `utilization`, plus the
 reset epoch) under
 `HERDR_PLUGIN_STATE_DIR`/`MODEL_LANES_STATE_DIR`/`XDG_STATE_HOME` at
 `herdr/plugins/terry.herdr-model-lanes/claude-statusline.json`, written
-atomically with mode `0600`. `session_id`, `model`, `cwd`, transcript
-paths, and prompt data are never persisted. The bundled
+atomically with mode `0600`. The bundled
 `claude_max_usage.py` helper reads this cache before any credential or
 network access and uses it while `captured_at` is no more than 30 minutes
 old and the weekly window has not expired; `--refresh` does not bypass a
@@ -62,6 +61,12 @@ platform, a locked Keychain, a missing or insecure credentials file, or a
 signed-out session), Claude displays as `Cl n/a` while Codex keeps working.
 With the statusLine feed configured, the endpoint fallback rarely runs and
 Claude numbers track the same data Claude Code itself displays.
+
+On Linux with Bash 5, the Antigravity and Claude status-line wrappers cache
+only the rendered line per agent process under `render-cache` in the plugin
+state directory. Hits within five seconds skip Python; set
+`MODEL_LANES_STATUSLINE_MIN_INTERVAL=0` to disable this. Forwarding with `--`
+never uses the render cache. Other status-line input fields are not stored.
 
 Grok quota comes from the bundled `grok_usage.py` helper in the same shape.
 It is the sole credential boundary for Grok: it reads the login key from the

@@ -1,4 +1,4 @@
-#!/bin/sh
+#!/bin/bash
 # claude-statusline: statusLine feed for Claude Code.
 # Usage: claude-statusline [-- downstream-command args...]
 # Reads at most 1 MiB of status-line JSON on stdin, caches the normalized
@@ -6,6 +6,69 @@
 # status line (or forwards stdin to the downstream command after "--").
 
 set -eu
+
+set_state_dir() {
+    : "${HERDR_PLUGIN_STATE_DIR:=${MODEL_LANES_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/herdr/plugins/terry.herdr-model-lanes}}"
+    export HERDR_PLUGIN_STATE_DIR
+}
+
+# Keep the builtin-only cache path in sync with antigravity-statusline.
+render_key() {
+    local pid=$PPID hop stat comm
+    local -a fields
+    for (( hop = 0; hop <= 3; hop++ )); do
+        stat= comm=
+        IFS= read -r -d '' stat 2>/dev/null < "/proc/$pid/stat" || [[ -n $stat ]] || return 1
+        # The comm field can itself contain spaces and closing parentheses.
+        IFS=' ' read -r -a fields <<< "${stat##*)}"
+        [[ ${fields[1]-} =~ ^[0-9]+$ && ${fields[19]-} =~ ^[0-9]+$ ]] || return 1
+        (( hop < 3 )) || break
+        IFS= read -r -d '' comm 2>/dev/null < "/proc/$pid/comm" || [[ -n $comm ]] || return 1
+        case ${comm%$'\n'} in
+            sh|dash|bash)
+                pid=${fields[1]}
+                ;;
+            *) break ;;
+        esac
+    done
+    render_cache=$HERDR_PLUGIN_STATE_DIR/render-cache/$1-$pid-${fields[19]}
+}
+
+serve_render_cache() {
+    local LC_ALL=C stamp age chunk remaining=1048576
+    IFS= read -r -u 3 stamp || return 1
+    [[ $stamp =~ ^[0-9]{1,18}$ ]] || return 1
+    age=$(( EPOCHSECONDS - 10#$stamp ))
+    # Don't cast arbitrarily large user-supplied intervals to shell integers.
+    (( age >= 0 && (${#window} > 18 || age < 10#$window) )) || return 1
+
+    # Count bytes, including NUL delimiters, against the input bound.
+    while (( remaining > 0 )) && IFS= read -r -d '' -n "$remaining" chunk; do
+        remaining=$(( remaining - ${#chunk} - 1 ))
+    done
+    # Shell variables cannot store NUL. Replay each separator explicitly;
+    # at EOF, the final chunk still has its original trailing newlines.
+    while IFS= read -r -d '' -u 3 chunk; do
+        printf '%s\0' "$chunk"
+    done
+    printf '%s' "$chunk"
+    return 0
+}
+
+if (( $# == 0 )); then
+    set_state_dir
+    unset MODEL_LANES_RENDER_CACHE
+    window=${MODEL_LANES_STATUSLINE_MIN_INTERVAL-5}
+    if (( BASH_VERSINFO[0] >= 5 )) && [[ -n ${EPOCHSECONDS-} && $window =~ ^\+?0*([1-9][0-9]*)$ ]]; then
+        window=${BASH_REMATCH[1]}
+        if render_key claude; then
+            if [[ -f $render_cache ]] && serve_render_cache 2>/dev/null 3< "$render_cache"; then
+                exit 0
+            fi
+            export MODEL_LANES_RENDER_CACHE=$render_cache
+        fi
+    fi
+fi
 
 script="$0"
 if resolved=$(readlink -f "$script" 2>/dev/null) && [ -n "$resolved" ]; then
@@ -21,7 +84,5 @@ EOF
 fi
 plugin_dir=$(CDPATH= cd -- "$(dirname -- "$script")/.." && pwd)
 
-: "${HERDR_PLUGIN_STATE_DIR:=${MODEL_LANES_STATE_DIR:-${XDG_STATE_HOME:-$HOME/.local/state}/herdr/plugins/terry.herdr-model-lanes}}"
-export HERDR_PLUGIN_STATE_DIR
-
+set_state_dir
 exec python3 "$plugin_dir/claude_statusline.py" "$@"

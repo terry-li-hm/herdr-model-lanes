@@ -19,8 +19,12 @@ those two normalized windows to `claude-statusline.json` in the plugin state
 directory (`HERDR_PLUGIN_STATE_DIR`, then `MODEL_LANES_STATE_DIR`, then
 `XDG_STATE_HOME`/`~/.local/state` under
 `herdr/plugins/terry.herdr-model-lanes`), written atomically with mode
-`0600`. It never persists `session_id`, `model`, `cwd`, workspace,
-transcript paths, or prompt data, and never echoes stdin in errors. When
+`0600`. Separately, each wrapper caches the last rendered status line per
+agent process under `render-cache` in the same state directory (directory
+`0700`, files `0600`, entries pruned after an hour), so a re-render inside
+the window replays it without starting Python; that line can show the
+model's display name. It never persists `session_id`, `cwd`, workspace,
+transcript paths, or prompt data as fields, and never echoes stdin in errors. When
 arguments follow `--`, the original stdin bytes are forwarded to that exact
 argv without a shell and with a short timeout; on failure the collector
 renders its own concise status line. The helper reads this cache before any

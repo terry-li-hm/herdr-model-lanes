@@ -3,14 +3,15 @@
 Claude Code invokes the configured ``statusLine`` command for every render
 and pipes one JSON document over stdin. This collector reads at most 1 MiB
 of that document, normalizes the ``rate_limits.five_hour`` and
-``rate_limits.seven_day`` windows, and persists only ``captured_at`` plus
+``rate_limits.seven_day`` windows, and persists ``captured_at`` plus
 those two windows (normalized ``utilization`` and reset epoch) into the
 plugin state directory. Input windows use the documented
 ``used_percentage`` field, which is normalized to ``utilization`` in the
 cache. Every other input field — ``session_id``, ``model``,
 ``workspace``/``cwd``, transcript paths, prompts — is used only to render a
-status line and is never persisted. The transcript file is never read; only
-its modification time is checked.
+status line. The rendered line is cached per agent process for the render
+window under ``render-cache``; nothing else is persisted. The transcript
+file is never read; only its modification time is checked.
 
 Claude Code re-runs the command on events, and on a timer when the
 ``statusLine`` setting carries a ``refreshInterval``. A timer run in an idle
@@ -673,7 +674,14 @@ def main(argv: list[str] | None = None) -> int:
                     )
         if downstream and run_downstream(downstream, stdin_bytes):
             return 0
-        print(render_status_line(document, five_hour, seven_day, now))
+        line = render_status_line(document, five_hour, seven_day, now)
+        cache_path = os.environ.get("MODEL_LANES_RENDER_CACHE") if not argv else None
+        if cache_path:
+            from antigravity_statusline import print_and_cache_render
+
+            print_and_cache_render(line, cache_path)
+        else:
+            print(line)
         return 0
     except StatuslineError as exc:
         print(f"claude statusline error: {exc}", file=sys.stderr)

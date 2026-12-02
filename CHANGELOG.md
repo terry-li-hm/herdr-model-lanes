@@ -4,6 +4,9 @@
 
 ### Changed
 
+- On Linux with Bash 5, the Antigravity and Claude status-line wrappers reuse
+  the last render per agent process for five seconds without starting Python.
+  Set `MODEL_LANES_STATUSLINE_MIN_INTERVAL=0` to disable the render cache.
 - The model-scoped weekly segment of the `claude-statusline` line now carries
   a signed pace mark: the scoped utilization minus the share of the week that
   had already passed when the reading was taken, in whole percentage points
