@@ -132,7 +132,9 @@ CODEX_RESET_HISTORY_FILENAME = "codex-reset-history.jsonl"
 CLAUDE_CACHE_FILENAME = "claude-quota.json"
 CLAUDE_MAIN_PROFILE_DIRNAME = ".claude-account6"
 CLAUDE_MAIN_PROFILES_DIRNAME = "profiles"
-CLAUDE_SECONDARY_PROFILES = (".claude-account2", ".claude-account5")
+# 2026-12-03: ".claude-account2" and ".claude-account5" were retired, leaving
+# CLAUDE_MAIN_PROFILE_DIRNAME (".claude-account6") as the sole active Claude profile.
+CLAUDE_SECONDARY_PROFILES: tuple[str, ...] = ()
 CLAUDE_SECONDARY_EXHAUSTED_UTILIZATION = 98.0
 CLAUDE_PICK_CACHE_FILENAME = "claude-pick-cache.json"
 CLAUDE_STATUSLINE_CACHE_FILENAME = "claude-statusline.json"
@@ -3088,6 +3090,10 @@ def all_secondary_claude_exhausted(state_dir: Path, now: int) -> bool:
             profiles_root = base / CLAUDE_MAIN_PROFILES_DIRNAME
         if not stat.S_ISDIR(profiles_root.lstat().st_mode):
             return False
+        # No secondary profiles means no secondary resets to wait for; ``all(())``
+        # would otherwise claim vacuous exhaustion and misroute the plan guidance.
+        if not CLAUDE_SECONDARY_PROFILES:
+            return False
         return all(
             _secondary_claude_profile_exhausted(profiles_root / name, now)
             for name in CLAUDE_SECONDARY_PROFILES
@@ -3145,7 +3151,9 @@ def _claude_main_pace_lines(
             f"({fable_anomaly.unexplained_delta_pct:+.1f} pts unexplained, "
             f"{_format_anomaly_age(fable_anomaly.age_seconds)} ago)"
         )
-    if pace.overall_ahead_of_fable is True:
+    # Without secondary Claude profiles there is nothing to route through
+    # claude-pick and no secondary reset to wait for, so no guidance is added.
+    if pace.overall_ahead_of_fable is True and CLAUDE_SECONDARY_PROFILES:
         if secondary_exhausted:
             lines.append(
                 "overall is ahead of Fable, but all secondary Claude accounts are "
@@ -3350,6 +3358,7 @@ def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
         if pace is not None:
             secondary_exhausted = (
                 pace.overall_ahead_of_fable is True
+                and bool(CLAUDE_SECONDARY_PROFILES)
                 and all_secondary_claude_exhausted(state_dir, now)
             )
             for line in _claude_main_pace_lines(

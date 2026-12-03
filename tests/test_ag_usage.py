@@ -922,11 +922,11 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         self.assert_pace_line(
             out, "60% used, pace +10.0 pts", "30% used, pace -20.0 pts"
         )
-        self.assertIn(
-            "overall is ahead of Fable: route non-advisor Opus build workers, "
-            "helpers, and handovers through claude-pick",
-            out,
-        )
+        # No secondary Claude profiles exist by default, so neither claude-pick
+        # routing nor a secondary reset can be advised.
+        self.assertNotIn("through claude-pick", out)
+        self.assertNotIn("until a secondary reset", out)
+        self.assertNotIn("overall is ahead of Fable", out)
         self.assertIn(
             "Fable is lagging its weekly pace: work down ready, verifiable, "
             "zero-debt Fable jobs while the surplus guardrails hold",
@@ -1567,9 +1567,9 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         self.assertEqual(
             sum(line.startswith("Fable burn anomaly:") for line in lines), 1
         )
-        self.assertTrue(lines[pace_index + 2].startswith("overall is ahead of Fable:"))
+        self.assertNotIn("overall is ahead of Fable", lines)
         self.assertTrue(
-            lines[pace_index + 3].startswith("Fable is lagging its weekly pace:")
+            lines[pace_index + 2].startswith("Fable is lagging its weekly pace:")
         )
         self.assertTrue(lines[-1].endswith("do not create work for quota alone"))
 
@@ -1714,6 +1714,15 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         "overall is ahead of Fable, but all secondary Claude accounts are exhausted: "
         "keep work on main Claude or another admitted provider until a secondary reset"
     )
+    # The last secondary Claude profiles were retired on 2026-12-03, so
+    # ``CLAUDE_SECONDARY_PROFILES`` is empty by default. Restore them around each
+    # exhaustion test so that logic stays fully covered.
+    retired_secondary_profiles = (".claude-account2", ".claude-account5")
+
+    def use_retired_secondaries(self):
+        return mock.patch.object(
+            quota, "CLAUDE_SECONDARY_PROFILES", self.retired_secondary_profiles
+        )
 
     def seed_secondary(
         self,
@@ -1757,8 +1766,9 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         self.seed_secondary(".claude-account2", 100)
         self.seed_secondary(".claude-account5", 100)
 
-        self.assert_secondary_routing(exhausted=True)
-        pace = self.pace_json()
+        with self.use_retired_secondaries():
+            self.assert_secondary_routing(exhausted=True)
+            pace = self.pace_json()
         self.assertEqual(
             set(pace), {"overall", "fable", "overall_ahead_of_fable", "fable_lagging"}
         )
@@ -1774,20 +1784,23 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         )
         self.seed_secondary(".claude-account5", 100)
 
-        self.assert_secondary_routing(exhausted=True)
+        with self.use_retired_secondaries():
+            self.assert_secondary_routing(exhausted=True)
 
     def test_healthy_secondary_preserves_routing(self) -> None:
         self.seed(overall=60, fable=30)
         self.seed_secondary(".claude-account2", 100)
         self.seed_secondary(".claude-account5", 50)
 
-        self.assert_secondary_routing(exhausted=False)
+        with self.use_retired_secondaries():
+            self.assert_secondary_routing(exhausted=False)
 
     def test_missing_secondary_preserves_routing(self) -> None:
         self.seed(overall=60, fable=30)
         self.seed_secondary(".claude-account2", 100)
 
-        self.assert_secondary_routing(exhausted=False)
+        with self.use_retired_secondaries():
+            self.assert_secondary_routing(exhausted=False)
 
     def test_expired_secondary_weekly_window_cannot_prove_exhaustion(self) -> None:
         self.seed(overall=60, fable=30)
@@ -1799,7 +1812,8 @@ class ClaudeMainPaceTests(HermeticUsageTests):
             five_hour={"utilization": 100, "resets_at": NOW + 3_600},
         )
 
-        self.assert_secondary_routing(exhausted=False)
+        with self.use_retired_secondaries():
+            self.assert_secondary_routing(exhausted=False)
 
     def test_expired_secondary_five_hour_window_does_not_count(self) -> None:
         self.seed(overall=60, fable=30)
@@ -1808,7 +1822,8 @@ class ClaudeMainPaceTests(HermeticUsageTests):
             ".claude-account5", 40, five_hour={"utilization": 100, "resets_at": NOW}
         )
 
-        self.assert_secondary_routing(exhausted=False)
+        with self.use_retired_secondaries():
+            self.assert_secondary_routing(exhausted=False)
 
     def test_newest_live_secondary_cache_overrides_older_exhaustion(self) -> None:
         self.seed(overall=60, fable=30)
@@ -1821,7 +1836,8 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         )
         self.seed_secondary(".claude-account5", 20)
 
-        self.assert_secondary_routing(exhausted=False)
+        with self.use_retired_secondaries():
+            self.assert_secondary_routing(exhausted=False)
 
     def test_direct_main_profile_uses_sibling_caches_at_threshold(self) -> None:
         self.seed(overall=60, fable=30)
@@ -1834,7 +1850,10 @@ class ClaudeMainPaceTests(HermeticUsageTests):
             captured_at=NOW + quota.CLAUDE_PACE_MAX_AHEAD_SECS + 1,
         )
 
-        with mock.patch.dict(os.environ, {"HERDR_PLUGIN_STATE_DIR": str(self.profile)}):
+        with (
+            self.use_retired_secondaries(),
+            mock.patch.dict(os.environ, {"HERDR_PLUGIN_STATE_DIR": str(self.profile)}),
+        ):
             self.assert_secondary_routing(exhausted=True)
 
     def test_exhausted_secondaries_do_not_add_guidance_when_overall_is_not_ahead(
@@ -1844,8 +1863,9 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         self.seed_secondary(".claude-account2", 100)
         self.seed_secondary(".claude-account5", 100)
 
-        self.assertIs(self.pace_json()["overall_ahead_of_fable"], False)
-        self.assertNotIn("overall is ahead of Fable", self.run_plan())
+        with self.use_retired_secondaries():
+            self.assertIs(self.pace_json()["overall_ahead_of_fable"], False)
+            self.assertNotIn("overall is ahead of Fable", self.run_plan())
 
     def test_symlinked_secondary_profile_cannot_prove_exhaustion(self) -> None:
         self.seed(overall=60, fable=30)
@@ -1854,8 +1874,9 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         decoy = directory.rename(self.state / "decoy-profile")
         directory.symlink_to(decoy, target_is_directory=True)
 
-        self.assertFalse(quota.all_secondary_claude_exhausted(self.state, NOW))
-        self.assert_secondary_routing(exhausted=False)
+        with self.use_retired_secondaries():
+            self.assertFalse(quota.all_secondary_claude_exhausted(self.state, NOW))
+            self.assert_secondary_routing(exhausted=False)
 
     def test_symlinked_secondary_cache_cannot_prove_exhaustion(self) -> None:
         self.seed(overall=60, fable=30)
@@ -1864,8 +1885,75 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         decoy = cache.rename(self.state / "decoy.json")
         cache.symlink_to(decoy)
 
+        with self.use_retired_secondaries():
+            self.assertFalse(quota.all_secondary_claude_exhausted(self.state, NOW))
+            self.assert_secondary_routing(exhausted=False)
+
+    # -- retired secondary profiles (default) ---------------------------------
+
+    def test_default_has_no_secondary_profiles(self) -> None:
+        self.assertEqual(quota.CLAUDE_SECONDARY_PROFILES, ())
+        self.assertEqual(quota.CLAUDE_MAIN_PROFILE_DIRNAME, ".claude-account6")
+
+    def test_retired_secondaries_exhausted_caches_do_not_change_default_guidance(
+        self,
+    ) -> None:
+        self.seed(overall=60, fable=30)
+        self.seed_secondary(".claude-account2", 100)
+        self.seed_secondary(".claude-account5", 100)
+
         self.assertFalse(quota.all_secondary_claude_exhausted(self.state, NOW))
-        self.assert_secondary_routing(exhausted=False)
+        out = self.run_plan()
+        self.assertNotIn("through claude-pick", out)
+        self.assertNotIn(self.exhausted_line, out)
+        self.assertNotIn("overall is ahead of Fable", out)
+        self.assertIn("Fable is lagging its weekly pace", out)
+        self.assertIs(self.pace_json()["overall_ahead_of_fable"], True)
+
+    def test_pace_lines_omit_secondary_guidance_only_without_profiles(self) -> None:
+        pace = quota.ClaudeMainPace(
+            overall=quota.ClaudePaceReading(
+                utilization=60.0,
+                elapsed_percent=50.0,
+                pace_points=10.0,
+                observed_at=NOW,
+                resets_at=HALF_WEEK_RESET,
+            ),
+            fable=quota.ClaudePaceReading(
+                utilization=30.0,
+                elapsed_percent=50.0,
+                pace_points=-20.0,
+                observed_at=NOW,
+                resets_at=HALF_WEEK_RESET,
+            ),
+        )
+
+        # ``overall_ahead_of_fable`` and ``fable_lagging`` are derived properties.
+        self.assertIs(pace.overall_ahead_of_fable, True)
+        self.assertIs(pace.fable_lagging, True)
+        default_lines = quota._claude_main_pace_lines(pace, secondary_exhausted=True)
+        self.assertEqual(
+            default_lines,
+            [
+                (
+                    "Main Claude weekly pace: overall 60% used, pace +10.0 pts; "
+                    "Fable 30% used, pace -20.0 pts"
+                ),
+                (
+                    "Fable is lagging its weekly pace: work down ready, verifiable, "
+                    "zero-debt Fable jobs while the surplus guardrails hold"
+                ),
+            ],
+        )
+        with self.use_retired_secondaries():
+            healthy = "\n".join(quota._claude_main_pace_lines(pace))
+            exhausted = "\n".join(
+                quota._claude_main_pace_lines(pace, secondary_exhausted=True)
+            )
+        self.assertIn("through claude-pick", healthy)
+        self.assertNotIn("until a secondary reset", healthy)
+        self.assertIn(self.exhausted_line, exhausted)
+        self.assertNotIn("through claude-pick", exhausted)
 
 
 if __name__ == "__main__":
