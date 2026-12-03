@@ -8,9 +8,10 @@ normalized quota windows as JSON: the tightest Gemini window, plus the
 tightest third-party (Claude/GPT) window when such a group is reported.
 
 The CSRF token never appears in argv constructed by this helper, logs,
-caches, stdout errors, exception messages, or files. This helper does not
-spawn ``agy`` or the desktop app; if neither is already running, quota is
-unavailable. Loopback TLS verification is skipped only for 127.0.0.1.
+caches, stdout errors, exception messages, or files. The legacy reader
+uses only already-running servers and skips TLS verification only for
+127.0.0.1. The opt-in public-pro source invokes the fixed native CLI
+launcher instead, without discovering servers or reading credentials.
 """
 
 from __future__ import annotations
@@ -26,6 +27,13 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from urllib.error import URLError
 from urllib.parse import urlparse
+
+from antigravity_cli_source import (
+    PublicProError,
+    Source,
+    fetch_public_pro,
+    selected_source,
+)
 
 PLUGIN_VERSION = "3.4.0"
 FETCH_TIMEOUT_SECS = 5
@@ -301,7 +309,11 @@ def probe_available(
     ps_output: str | None = None,
     lsof_for_pid: Callable[[int], str] | None = None,
 ) -> bool:
-    """True when a local Antigravity quota server is already running."""
+    """Expose explicit source selections, otherwise detect a local quota server."""
+    if selected_source() is not Source.LEGACY:
+        # An unavailable launcher or invalid marker should show n/a without
+        # probing for another account's server.
+        return True
     try:
         return bool(discover_servers(ps_output=ps_output, lsof_for_pid=lsof_for_pid))
     except AntigravityUsageError:
@@ -410,12 +422,17 @@ def fetch_from_local(
 def main() -> int:
     """Print the normalized windows, or a credential-free error."""
     try:
-        window = fetch_from_local()
-    except AntigravityUsageError as exc:
-        message = str(exc)
-        print(f"antigravity usage error: {message}", file=sys.stderr)
+        source = selected_source()
+        if source is Source.LEGACY:
+            payload = fetch_from_local()
+        elif source is Source.PUBLIC_PRO:
+            payload = {**fetch_public_pro(), "source": source.value}
+        else:
+            raise PublicProError("invalid Antigravity public-pro marker")
+    except (AntigravityUsageError, PublicProError) as exc:
+        print(f"antigravity usage error: {exc}", file=sys.stderr)
         return 1
-    print(json.dumps(window))
+    print(json.dumps(payload))
     return 0
 
 

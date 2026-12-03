@@ -8,9 +8,11 @@ reads at most 1 MiB of that document, normalizes the ``quota`` bucket map
 used/remaining percentages and reset epoch — plus, when the payload reports
 third-party (``3p``, Claude/GPT) buckets, the tightest of those, into the
 plugin state directory as ``antigravity-quota.json``, the cache
-``herdr_model_lanes.load_antigravity_cache`` reads. Every other input
-field — ``session_id``, ``model``, ``workspace``/``cwd``, transcript paths
-— is used only to render a status line. The rendered line is cached per
+``herdr_model_lanes.load_antigravity_cache`` reads. The public-pro opt-in
+reserves that shared cache for the native usage command; local rendering
+still uses session data. Every other input field — ``session_id``,
+``model``, ``workspace``/``cwd``, transcript paths — is used only to
+render a status line. The rendered line is cached per
 agent process for the render window under ``render-cache``; nothing else
 is persisted. The transcript file is never read; only its modification
 time is checked.
@@ -78,6 +80,8 @@ import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
+
+from antigravity_cli_source import Source, selected_source
 
 PLUGIN_ID_PATH = "herdr/plugins/terry.herdr-model-lanes"
 CACHE_FILENAME = "antigravity-quota.json"
@@ -368,7 +372,11 @@ def save_cache(
             handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
-        os.replace(temp_name, path)
+        if selected_source() is Source.LEGACY:
+            os.replace(temp_name, path)
+        else:
+            # The selection may have changed since main checked it.
+            os.unlink(temp_name)
     except BaseException:
         try:
             os.unlink(temp_name)
@@ -381,8 +389,8 @@ def _read_existing_cache(path: Path) -> dict | None:
     """The existing cache payload, or None when absent or unusable.
 
     The read is bounded to ``MAX_CACHE_BYTES``; a missing, unreadable,
-    oversized, non-object or invalid-JSON file counts as no cache, so a
-    fresh reading always wins over a broken one.
+    oversized, non-object, invalid-JSON or foreign-source file counts as
+    no cache, so a legacy session never carries over another source's quota.
     """
     try:
         with open(path, "rb") as handle:
@@ -395,7 +403,9 @@ def _read_existing_cache(path: Path) -> dict | None:
         existing = json.loads(data.decode("utf-8"))
     except (ValueError, UnicodeDecodeError, RecursionError):
         return None
-    return existing if isinstance(existing, dict) else None
+    if isinstance(existing, dict) and existing.get("source") is None:
+        return existing
+    return None
 
 
 def _cache_is_fresh(existing: dict, now: int) -> bool:
@@ -1031,8 +1041,10 @@ def main(argv: list[str] | None = None) -> int:
         windows = parse_quota_document(document, now)
         gemini = tightest_gemini_window(windows)
         third_party = tightest_third_party_window(windows)
-        if (gemini is not None or third_party is not None) and session_is_current(
-            document, now
+        if (
+            (gemini is not None or third_party is not None)
+            and selected_source() is Source.LEGACY
+            and session_is_current(document, now)
         ):
             try:
                 cache_path = statusline_cache_path()
