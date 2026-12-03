@@ -114,7 +114,7 @@ cadence as Grok, and the router uses the tightest Gemini bucket (weekly, or
 five-hour when that is more constrained). Claude/GPT buckets on the same
 plan are not the routing window because a default `agy` session spends Gemini.
 
-On hosts with a separate, public-only Pro launcher, an owner-only regular file at `~/.config/herdr-model-lanes/antigravity-public-pro` containing `public-pro` selects the launcher's `~/.local/bin/agy usage --json` output as the sole quota source. Provision and verify the account-specific launcher before selecting it. This mode refreshes successful readings on demand after five minutes and never selects a running session by process or reuses the former account's cache. Existing status lines continue rendering their own subscriptions without updating the shared reading. A fully unused bucket can show 100 percent with no reset countdown. Without the marker, the reader instead asks `~/.local/bin/agy usage --json` first and falls back to an already-running local server only when that CLI read fails.
+The helper asks `~/.local/bin/agy usage --json` first and falls back to an already-running local server only when that CLI read fails.
 
 Kimi Code quota comes from the bundled `kimi_usage.py` helper in the same
 shape. It is the sole credential boundary for Kimi Code: the key is looked

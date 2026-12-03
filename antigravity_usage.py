@@ -10,10 +10,8 @@ tightest third-party (Claude/GPT) window when such a group is reported.
 The CSRF token never appears in argv constructed by this helper, logs,
 caches, stdout errors, exception messages, or files. The legacy reader
 uses only already-running servers and skips TLS verification only for
-127.0.0.1. Without a public-pro marker the fixed native CLI launcher
-(``~/.local/bin/agy usage --json``) is asked first and the local reader
-is only the fallback. The opt-in public-pro source invokes the same
-launcher alone, without discovering servers or reading credentials."""
+127.0.0.1. The fixed native CLI launcher (``~/.local/bin/agy usage
+--json``) is asked first and the local reader is only the fallback."""
 
 from __future__ import annotations
 
@@ -31,12 +29,7 @@ from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import urlparse
 
-from antigravity_cli_source import (
-    PublicProError,
-    Source,
-    fetch_public_pro,
-    selected_source,
-)
+from antigravity_cli_source import NativeCliError, fetch_native_cli
 
 PLUGIN_VERSION = "3.4.0"
 FETCH_TIMEOUT_SECS = 5
@@ -322,11 +315,7 @@ def probe_available(
     ps_output: str | None = None,
     lsof_for_pid: Callable[[int], str] | None = None,
 ) -> bool:
-    """Expose explicit source selections, otherwise detect a way to read quota."""
-    if selected_source() is not Source.LEGACY:
-        # An unavailable launcher or invalid marker should show n/a without
-        # probing for another account's server.
-        return True
+    """Detect a way to read quota."""
     if _native_launcher_available():
         # The native CLI answers without a running session, so no server
         # needs to be discovered.
@@ -439,19 +428,13 @@ def fetch_from_local(
 def main() -> int:
     """Print the normalized windows, or a credential-free error."""
     try:
-        source = selected_source()
-        if source is Source.LEGACY:
-            try:
-                payload = fetch_public_pro()
-            except PublicProError:
-                # The native CLI is unavailable or unusable on this host;
-                # only then ask an already-running local server.
-                payload = fetch_from_local()
-        elif source is Source.PUBLIC_PRO:
-            payload = {**fetch_public_pro(), "source": source.value}
-        else:
-            raise PublicProError("invalid Antigravity public-pro marker")
-    except (AntigravityUsageError, PublicProError) as exc:
+        try:
+            payload = fetch_native_cli()
+        except NativeCliError:
+            # The native CLI is unavailable or unusable on this host;
+            # only then ask an already-running local server.
+            payload = fetch_from_local()
+    except (AntigravityUsageError, NativeCliError) as exc:
         print(f"antigravity usage error: {exc}", file=sys.stderr)
         return 1
     print(json.dumps(payload))

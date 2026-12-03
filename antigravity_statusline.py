@@ -8,9 +8,8 @@ reads at most 1 MiB of that document, normalizes the ``quota`` bucket map
 used/remaining percentages and reset epoch — plus, when the payload reports
 third-party (``3p``, Claude/GPT) buckets, the tightest of those, into the
 plugin state directory as ``antigravity-quota.json``, the cache
-``herdr_model_lanes.load_antigravity_cache`` reads. The public-pro opt-in
-reserves that shared cache for the native usage command; local rendering
-still uses session data. Every other input field — ``session_id``,
+``herdr_model_lanes.load_antigravity_cache`` reads; local rendering still
+uses session data. Every other input field — ``session_id``,
 ``model``, ``workspace``/``cwd``, transcript paths — is used only to
 render a status line. The rendered line is cached per
 agent process for the render window under ``render-cache``; nothing else
@@ -80,8 +79,6 @@ import tempfile
 import time
 from datetime import UTC, datetime
 from pathlib import Path
-
-from antigravity_cli_source import Source, selected_source
 
 PLUGIN_ID_PATH = "herdr/plugins/terry.herdr-model-lanes"
 CACHE_FILENAME = "antigravity-quota.json"
@@ -372,11 +369,7 @@ def save_cache(
             handle.write(encoded)
             handle.flush()
             os.fsync(handle.fileno())
-        if selected_source() is Source.LEGACY:
-            os.replace(temp_name, path)
-        else:
-            # The selection may have changed since main checked it.
-            os.unlink(temp_name)
+        os.replace(temp_name, path)
     except BaseException:
         try:
             os.unlink(temp_name)
@@ -389,8 +382,8 @@ def _read_existing_cache(path: Path) -> dict | None:
     """The existing cache payload, or None when absent or unusable.
 
     The read is bounded to ``MAX_CACHE_BYTES``; a missing, unreadable,
-    oversized, non-object, invalid-JSON or foreign-source file counts as
-    no cache, so a legacy session never carries over another source's quota.
+    oversized, non-object, invalid-JSON or stamped file counts as
+    no cache, so a stale reading from the removed selector never shows.
     """
     try:
         with open(path, "rb") as handle:
@@ -1041,10 +1034,8 @@ def main(argv: list[str] | None = None) -> int:
         windows = parse_quota_document(document, now)
         gemini = tightest_gemini_window(windows)
         third_party = tightest_third_party_window(windows)
-        if (
-            (gemini is not None or third_party is not None)
-            and selected_source() is Source.LEGACY
-            and session_is_current(document, now)
+        if (gemini is not None or third_party is not None) and session_is_current(
+            document, now
         ):
             try:
                 cache_path = statusline_cache_path()

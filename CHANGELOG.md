@@ -112,6 +112,16 @@
   redirect rejection, and normalized output are unchanged. Any other platform
   fails clearly and shows `Cl n/a`.
 
+### Removed
+
+- The Antigravity public Pro selector. The owner-only marker file at
+  `~/.config/herdr-model-lanes/antigravity-public-pro`, its `cli-public-pro`
+  source stamp, its five-minute cadence and the `fetch_public_pro` /
+  `PublicProError` names are gone; the helper now always asks the native
+  `~/.local/bin/agy usage --json` first (`fetch_native_cli`, `NativeCliError`)
+  and falls back to an already-running local server. A cache or attempt
+  file still stamped with `"source"` is treated as absent.
+
 ## 3.8.0 - 2026-08-25
 
 ### Added

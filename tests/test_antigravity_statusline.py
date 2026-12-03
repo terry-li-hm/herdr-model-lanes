@@ -23,9 +23,8 @@ SYNTHETIC_TRANSCRIPT = "/home/user/.antigravity/secret.jsonl"
 def setUpModule() -> None:
     """Isolate the suite from the launching session's width and colour.
 
-    The suite reads an unselected temporary HOME so an operator's opt-in
-    marker never turns these legacy expectations into public-pro ones; tests
-    that opt in install and patch their own synthetic HOME on top.
+    The suite reads a temporary HOME so an operator's own cache and launcher
+    never leak into these expectations.
     """
     home = tempfile.TemporaryDirectory(prefix="herdr-legacy-home-")
     unittest.addModuleCleanup(home.cleanup)
@@ -569,45 +568,6 @@ class CollectorMainTests(unittest.TestCase):
         )
         leftovers = [p.name for p in self.state.iterdir() if p.name != self.cache.name]
         self.assertEqual(leftovers, [])
-
-    def test_selected_source_keeps_legacy_statusline_local(self) -> None:
-        home = self.state / "home"
-        marker = home / ".config" / "herdr-model-lanes" / "antigravity-public-pro"
-        marker.parent.mkdir(parents=True)
-        marker.write_text("public-pro\n", encoding="ascii")
-        marker.chmod(0o600)
-        document = json.dumps(_payload(_live_quota())).encode()
-        now = 1_900_000_000
-        with (
-            mock.patch.dict(os.environ, {"HOME": str(home)}),
-            mock.patch.object(collector.time, "time", return_value=now),
-        ):
-            before = self._run(document)
-            self.assertFalse(self.cache.exists())
-            selected = json.dumps(
-                {
-                    "source": "cli-public-pro",
-                    "fetched_at": now,
-                    "gemini": _cached_window(72, 28, now + 14_400, 18_000),
-                }
-            ).encode()
-            self.cache.write_bytes(selected)
-            self.assertEqual(self._run(document), before)
-            self.assertEqual(self.cache.read_bytes(), selected)
-
-            # Opting out must not fold the tagged Gemini window into a new
-            # legacy cache when the status line only reports third-party quota.
-            marker.unlink()
-            third_party_only = _payload({"3p-weekly": _bucket(0.78)})
-            self.assertEqual(self._run(json.dumps(third_party_only).encode())[0], 0)
-            legacy_cache = json.loads(self.cache.read_bytes())
-            self.assertNotIn("source", legacy_cache)
-            self.assertNotIn("gemini", legacy_cache)
-            self.assertEqual(legacy_cache["third_party"]["remaining_percent"], 78)
-        rc, output, errors = before
-        self.assertEqual(rc, 0)
-        self.assertIn("7d 14%", output)
-        self.assertEqual(errors, "")
 
     def test_cache_round_trips_through_model_lanes(self) -> None:
         import herdr_model_lanes

@@ -94,13 +94,6 @@ from importlib import import_module
 from pathlib import Path
 from typing import BinaryIO, NoReturn
 
-from antigravity_cli_source import (
-    PublicProError,
-    Source,
-    fetch_public_pro,
-    selected_source,
-)
-
 _PROVIDER_USAGE_MODULES = {
     "antigravity_usage",
     "cursor_usage",
@@ -122,7 +115,6 @@ GLM_WINDOW_SECONDS = 5 * 3_600
 GLM_REFRESH_INTERVAL_SECS = 300
 GLM_HELPER_TIMEOUT_SECS = 12
 ANTIGRAVITY_REFRESH_INTERVAL_SECS = 1_800
-ANTIGRAVITY_PUBLIC_PRO_REFRESH_SECS = 300
 ANTIGRAVITY_HELPER_TIMEOUT_SECS = 12
 KIMI_REFRESH_INTERVAL_SECS = 300
 KIMI_HELPER_TIMEOUT_SECS = 12
@@ -307,7 +299,6 @@ class AntigravityUsage:
     gemini: QuotaWindow | None
     fetched_at: int
     third_party: QuotaWindow | None = None
-    source: str | None = None
 
 
 @dataclass(frozen=True)
@@ -598,19 +589,16 @@ def _parse_antigravity_window(value: object, field: str) -> QuotaWindow | None:
     return QuotaWindow(used, remaining, resets_at, window_seconds=int(window_seconds))
 
 
-def _antigravity_reset_is_valid(window: QuotaWindow, source: Source) -> bool:
-    # The same rule applies to every source: a legacy reading may now come
-    # from the native CLI, whose fully unused bucket has no countdown.
-    del source
+def _antigravity_reset_is_valid(window: QuotaWindow) -> bool:
+    # A reading may come from the native CLI, whose fully unused bucket has
+    # no countdown.
     if window.resets_at is None:
         return (window.used_percent, window.remaining_percent) == (0, 100)
     return window.resets_at > 0
 
 
-def parse_antigravity_usage(
-    payload: dict, fetched_at: int, *, source: Source = Source.LEGACY
-) -> AntigravityUsage:
-    """Parse the normalized, credential-free quota from the chosen source."""
+def parse_antigravity_usage(payload: dict, fetched_at: int) -> AntigravityUsage:
+    """Parse the normalized, credential-free quota from the helper."""
     if not isinstance(payload, dict):
         raise QuotaError("Antigravity helper payload is not an object")
     gemini = _parse_antigravity_window(payload.get("gemini"), "Antigravity gemini")
@@ -619,15 +607,12 @@ def parse_antigravity_usage(
     )
     if gemini is None and third_party is None:
         raise QuotaError("Antigravity gemini window missing")
-    if gemini is not None and not _antigravity_reset_is_valid(gemini, source):
+    if gemini is not None and not _antigravity_reset_is_valid(gemini):
         raise QuotaError("Antigravity helper gemini window has no reset timestamp")
-    if third_party is not None and not _antigravity_reset_is_valid(third_party, source):
+    if third_party is not None and not _antigravity_reset_is_valid(third_party):
         raise QuotaError("Antigravity helper third_party window has no reset timestamp")
     return AntigravityUsage(
-        gemini=gemini,
-        fetched_at=fetched_at,
-        third_party=third_party,
-        source=source.value,
+        gemini=gemini, fetched_at=fetched_at, third_party=third_party
     )
 
 
@@ -1258,14 +1243,10 @@ def save_antigravity_cache(path: Path, usage: AntigravityUsage) -> None:
     if usage.third_party is not None:
         payload["third_party"] = _antigravity_window_to_dict(usage.third_party)
     payload["fetched_at"] = usage.fetched_at
-    if usage.source is not None:
-        payload["source"] = usage.source
-    source = selected_source()
-    if source is not Source.UNKNOWN and usage.source == source.value:
-        _save_json(path, payload)
+    _save_json(path, payload)
 
 
-def _load_antigravity_window(raw: object, source: Source) -> QuotaWindow | None:
+def _load_antigravity_window(raw: object) -> QuotaWindow | None:
     """One cached window; ``None`` only for an absent key, else raise."""
     if raw is None:
         return None
@@ -1279,30 +1260,22 @@ def _load_antigravity_window(raw: object, source: Source) -> QuotaWindow | None:
     if not 0 <= used <= 100 or not 0 <= remaining <= 100 or window_seconds <= 0:
         raise ValueError("window values out of range")
     window = QuotaWindow(used, remaining, resets_at, window_seconds)
-    if not _antigravity_reset_is_valid(window, source):
+    if not _antigravity_reset_is_valid(window):
         raise ValueError("window has no reset timestamp")
     return window
 
 
 def load_antigravity_cache(path: Path) -> AntigravityUsage | None:
-    """Read only a cache that belongs to the currently selected source."""
-    return _load_antigravity_cache(path, selected_source())
-
-
-def _load_antigravity_cache(path: Path, source: Source) -> AntigravityUsage | None:
-    if source is Source.UNKNOWN:
-        return None
+    """Read a cache that carries no source stamp from the removed selector."""
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict) or raw.get("source") != source.value:
+        if not isinstance(raw, dict) or raw.get("source") is not None:
             return None
-        gemini = _load_antigravity_window(raw.get("gemini"), source)
-        third_party = _load_antigravity_window(raw.get("third_party"), source)
+        gemini = _load_antigravity_window(raw.get("gemini"))
+        third_party = _load_antigravity_window(raw.get("third_party"))
         if gemini is None and third_party is None:
             return None
-        return AntigravityUsage(
-            gemini, int(raw["fetched_at"]), third_party, source.value
-        )
+        return AntigravityUsage(gemini, int(raw["fetched_at"]), third_party)
     except (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         return None
 
@@ -1363,25 +1336,19 @@ def load_cursor_cache(path: Path) -> CursorUsage | None:
         return None
 
 
-def _load_attempt(path: Path, *, source: Source | None = None) -> int | None:
+def _load_attempt(path: Path) -> int | None:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        if source is not None and (
-            not isinstance(raw, dict) or raw.get("source") != source.value
-        ):
+        if not isinstance(raw, dict) or raw.get("source") is not None:
+            # An attempt stamped by the removed selector is not ours.
             return None
         return int(raw["attempted_at"])
     except (OSError, KeyError, TypeError, ValueError):
         return None
 
 
-def _save_attempt(
-    path: Path, attempted_at: int, *, source: Source | None = None
-) -> None:
-    payload = {"attempted_at": attempted_at}
-    if source is Source.PUBLIC_PRO:
-        payload["source"] = source.value
-    _save_json(path, payload)
+def _save_attempt(path: Path, attempted_at: int) -> None:
+    _save_json(path, {"attempted_at": attempted_at})
 
 
 @contextmanager
@@ -1644,18 +1611,9 @@ def query_glm(now: int | None = None, glm_command: list[str] | None = None) -> G
 def query_antigravity(
     now: int | None = None, antigravity_command: list[str] | None = None
 ) -> AntigravityUsage:
-    """Obtain quota from the selected native CLI or the legacy helper."""
+    """Obtain quota from the bundled helper, which asks the native CLI first."""
     if now is None:
         now = int(time.time())
-    source = selected_source()
-    if source is Source.UNKNOWN:
-        raise QuotaError("invalid Antigravity public-pro marker")
-    if source is Source.PUBLIC_PRO:
-        try:
-            payload = fetch_public_pro()
-        except PublicProError as exc:
-            raise QuotaError(str(exc)) from None
-        return parse_antigravity_usage(payload, fetched_at=now, source=source)
     command = (
         antigravity_command
         if antigravity_command is not None
@@ -1679,10 +1637,6 @@ def query_antigravity(
         payload = json.loads(completed.stdout)
     except ValueError as exc:
         raise QuotaError("Antigravity helper returned invalid JSON") from exc
-    if isinstance(payload, dict) and payload.get("source") == Source.PUBLIC_PRO.value:
-        # The opt-in changed before the legacy helper started; don't stamp
-        # an official CLI reading as legacy.
-        raise QuotaError("Antigravity quota source changed during refresh")
     return parse_antigravity_usage(payload, fetched_at=now)
 
 
@@ -1962,46 +1916,8 @@ def _refresh_antigravity(
     antigravity_command: list[str] | None,
 ) -> tuple[AntigravityUsage | None, bool, str | None]:
     with _cache_lock(cache_path):
-        source = selected_source()
-        if source is Source.UNKNOWN:
-            return None, False, "invalid Antigravity public-pro marker"
-        outcome = _refresh_antigravity_source(
-            force, cache_path, now, antigravity_command, source
-        )
-        if selected_source() is not source:
-            return None, False, "Antigravity quota source changed during refresh"
-        return outcome
-
-
-def _refresh_antigravity_source(
-    force: bool,
-    cache_path: Path,
-    now: int,
-    antigravity_command: list[str] | None,
-    source: Source,
-) -> tuple[AntigravityUsage | None, bool, str | None]:
-    cached = _load_antigravity_cache(cache_path, source)
-    attempt_path = _attempt_path(cache_path)
-    attempted_at = _load_attempt(attempt_path, source=source)
-    if source is Source.PUBLIC_PRO:
-        # Never modify the shared cache except on a successful official read.
-        if cached is not None and now - cached.fetched_at > CACHE_TTL_SECS:
-            cached = None
-        # Check failure backoff separately from the shorter success cadence.
-        if (
-            not force
-            and attempted_at is not None
-            and now - attempted_at < ANTIGRAVITY_REFRESH_INTERVAL_SECS
-        ):
-            return cached, cached is not None, None
-        if (
-            not force
-            and cached is not None
-            and now - cached.fetched_at < ANTIGRAVITY_PUBLIC_PRO_REFRESH_SECS
-        ):
-            return cached, False, None
-    else:
-        cached = _discard_expired(cache_path, cached, now)
+        cached = _discard_expired(cache_path, load_antigravity_cache(cache_path), now)
+        attempted_at = _load_attempt(_attempt_path(cache_path))
         freshness = max(
             cached.fetched_at if cached is not None else 0, attempted_at or 0
         )
@@ -2016,19 +1932,13 @@ def _refresh_antigravity_source(
                 and attempted_at > cached.fetched_at
             )
             return cached, failed_after_cache, None
-    _save_attempt(attempt_path, now, source=source)
-    try:
-        usage = query_antigravity(now=now, antigravity_command=antigravity_command)
-        if usage.source != source.value:
-            return None, False, "Antigravity quota source changed during refresh"
-        save_antigravity_cache(cache_path, usage)
-        if source is Source.PUBLIC_PRO:
-            # A remaining selected attempt is a failure or interrupted query,
-            # including a forced attempt in the same second as a success.
-            attempt_path.unlink(missing_ok=True)
-        return usage, False, None
-    except QuotaError as exc:
-        return cached, cached is not None, str(exc)
+        _save_attempt(_attempt_path(cache_path), now)
+        try:
+            usage = query_antigravity(now=now, antigravity_command=antigravity_command)
+            save_antigravity_cache(cache_path, usage)
+            return usage, False, None
+        except QuotaError as exc:
+            return cached, cached is not None, str(exc)
 
 
 def _refresh_kimi(
