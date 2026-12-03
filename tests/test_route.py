@@ -1,6 +1,7 @@
 import contextlib
 import io
 import json
+import os
 import random
 import tempfile
 import unittest
@@ -11,6 +12,15 @@ import herdr_model_lanes as quota
 
 NOW = 1_700_000_000
 WEEK = 604_800
+
+
+def setUpModule() -> None:
+    """Legacy suites read an unselected HOME, never the launching operator's."""
+    home = tempfile.TemporaryDirectory(prefix="herdr-legacy-home-")
+    unittest.addModuleCleanup(home.cleanup)
+    patcher = mock.patch.dict(os.environ, {"HOME": home.name})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 def window(remaining: int, reset_delta: int | None) -> quota.QuotaWindow:

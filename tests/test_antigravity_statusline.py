@@ -21,7 +21,17 @@ SYNTHETIC_TRANSCRIPT = "/home/user/.antigravity/secret.jsonl"
 
 
 def setUpModule() -> None:
-    """Isolate the suite from the launching session's width and colour."""
+    """Isolate the suite from the launching session's width and colour.
+
+    The suite reads an unselected temporary HOME so an operator's opt-in
+    marker never turns these legacy expectations into public-pro ones; tests
+    that opt in install and patch their own synthetic HOME on top.
+    """
+    home = tempfile.TemporaryDirectory(prefix="herdr-legacy-home-")
+    unittest.addModuleCleanup(home.cleanup)
+    home_patch = mock.patch.dict(os.environ, {"HOME": home.name})
+    home_patch.start()
+    unittest.addModuleCleanup(home_patch.stop)
     patcher = mock.patch.dict(os.environ, {"NO_COLOR": "1"})
     patcher.start()
     unittest.addModuleCleanup(patcher.stop)

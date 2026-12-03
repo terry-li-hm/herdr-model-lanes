@@ -1,5 +1,7 @@
 import io
 import json
+import os
+import tempfile
 import unittest
 import urllib.request
 from pathlib import Path
@@ -20,6 +22,15 @@ IDE_PS = (
 )
 AGY_PS = "61001 /Users/terry/.local/bin/agy --print-timeout 10m0s\n"
 LSOF = "language_ 42389 terry 7u IPv4 0x1 0t0 TCP 127.0.0.1:63842 (LISTEN)\n"
+
+
+def setUpModule() -> None:
+    """Legacy suites read an unselected HOME, never the launching operator's."""
+    home = tempfile.TemporaryDirectory(prefix="herdr-legacy-home-")
+    unittest.addModuleCleanup(home.cleanup)
+    patcher = mock.patch.dict(os.environ, {"HOME": home.name})
+    patcher.start()
+    unittest.addModuleCleanup(patcher.stop)
 
 
 class FakeResponse:
