@@ -149,9 +149,9 @@ def _profile_subdir(config_dir: str | os.PathLike[str] | None = None) -> str | N
 def _already_profile_scoped(base_dir: str) -> bool:
     """True when base_dir is already a per-profile state directory.
 
-    Callers such as quota_handoff.py pass a ``.../profile-<hash>`` state dir
-    and claude-pick passes ``.../profiles/<config-basename>``; those must not
-    get a second ``profiles/`` level appended.
+    State directories such as ``.../profile-<hash>`` and
+    ``.../profiles/<config-basename>`` must not get a second ``profiles/``
+    level appended.
     """
     norm_base = os.path.normpath(base_dir)
     return (
