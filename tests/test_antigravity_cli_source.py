@@ -9,6 +9,7 @@ import tempfile
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
+from typing import ClassVar
 from unittest import mock
 
 import antigravity_cli_source as cli
@@ -411,3 +412,153 @@ class PublicProReaderTests(unittest.TestCase):
                 ("antigravity_claude", None),
             ],
         )
+
+
+class LegacyNativeReaderTests(unittest.TestCase):
+    """Without a marker the native CLI is read first; the local server is a fallback."""
+
+    UNUSED: ClassVar[dict] = {
+        "used_percent": 0,
+        "remaining_percent": 100,
+        "resets_at": None,
+    }
+    PARTLY_USED: ClassVar[dict] = {
+        "used_percent": 5,
+        "remaining_percent": 95,
+        "resets_at": None,
+    }
+    NATIVE_SESSION_RESET = int(datetime(2026, 12, 4, 3, 2, 20, tzinfo=UTC).timestamp())
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        self.home = Path(temporary.name)
+        self.state = self.home / "state"
+        self.state.mkdir()
+        self.cache = self.state / quota.ANTIGRAVITY_CACHE_FILENAME
+        self.launcher = self.home / ".local" / "bin" / "agy"
+        self.launcher.parent.mkdir(parents=True)
+        self.calls = self.home / "calls"
+        self.enterContext(mock.patch.dict(os.environ, {"HOME": str(self.home)}))
+        self.enterContext(
+            mock.patch.object(
+                helper,
+                "discover_servers",
+                side_effect=AssertionError("unexpected server discovery"),
+            )
+        )
+        self.assertIs(cli.selected_source(), cli.Source.LEGACY)
+
+    def _install(self, output: str) -> None:
+        self.launcher.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            "assert sys.argv[1:] == ['usage', '--json']\n"
+            "assert os.getcwd() == '/'\n"
+            "assert sys.stdin.buffer.read() == b''\n"
+            f"with open({str(self.calls)!r}, 'a') as log:\n"
+            "    log.write('usage\\n')\n"
+            f"print({output!r})\n",
+            encoding="utf-8",
+        )
+        self.launcher.chmod(0o700)
+
+    def test_every_source_accepts_only_an_unused_window_without_reset(self) -> None:
+        week = "2030-01-10T00:00:00Z"
+        # (overrides on an unused window, valid, expected resets_at)
+        cases = (
+            ({}, True, None),
+            ({"resets_at": week}, True, WEEK_RESET),
+            ({"used_percent": 1}, False, None),
+            ({"used_percent": 100}, False, None),
+            (self.PARTLY_USED, False, None),
+            ({"resets_at": "1970-01-01T00:00:00Z"}, False, None),
+        )
+        for source in cli.Source:
+            for field in ("gemini", "third_party"):
+                for overrides, valid, resets_at in cases:
+                    with self.subTest(source=source, field=field, overrides=overrides):
+                        raw = {**self.UNUSED, **overrides}
+                        payload = {
+                            "gemini": {**self.UNUSED, "resets_at": week},
+                            field: {**raw, "window_seconds": 604_800},
+                        }
+                        if not valid:
+                            with self.assertRaisesRegex(
+                                quota.QuotaError, "has no reset timestamp"
+                            ):
+                                quota.parse_antigravity_usage(
+                                    payload, NOW, source=source
+                                )
+                            continue
+                        reading = quota.parse_antigravity_usage(
+                            payload, NOW, source=source
+                        )
+                        self.assertEqual(
+                            getattr(reading, field),
+                            quota.QuotaWindow(0, 100, resets_at, 604_800),
+                        )
+
+    def test_legacy_cache_round_trips_unused_window_without_reset(self) -> None:
+        gemini = quota.QuotaWindow(2, 98, SESSION_RESET, 18_000)
+        unused = quota.QuotaWindow(0, 100, None, 604_800)
+        reading = quota.AntigravityUsage(gemini, NOW, unused)
+        quota.save_antigravity_cache(self.cache, reading)
+        raw = json.loads(self.cache.read_bytes())
+        self.assertNotIn("source", raw)
+        self.assertIsNone(raw["third_party"]["resets_at"])
+        self.assertEqual(quota.load_antigravity_cache(self.cache), reading)
+        self.assertEqual(
+            quota._refresh_antigravity(False, self.cache, NOW, None),
+            (reading, False, None),
+        )
+        # Any other percentage without a reset stays an unreadable cache.
+        raw["third_party"].update(used_percent=5, remaining_percent=95)
+        self.cache.write_text(json.dumps(raw), encoding="ascii")
+        self.assertIsNone(quota.load_antigravity_cache(self.cache))
+
+    def test_native_fixture_reads_through_helper_and_query_path(self) -> None:
+        captured = (
+            Path(__file__).with_name("fixtures") / "agy-usage-native.json"
+        ).read_text(encoding="utf-8")
+        self._install(captured)
+
+        with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
+            self.assertEqual(helper.main(), 0)
+        payload = json.loads(output.getvalue())
+        self.assertNotIn("source", payload)
+        self.assertEqual(
+            payload,
+            {
+                "gemini": {
+                    "used_percent": 2,
+                    "remaining_percent": 98,
+                    "resets_at": "2026-12-04T03:02:20Z",
+                    "window_seconds": 18_000,
+                },
+                "third_party": {
+                    "used_percent": 0,
+                    "remaining_percent": 100,
+                    "resets_at": None,
+                    "window_seconds": 604_800,
+                },
+            },
+        )
+        self.assertTrue(helper.probe_available())
+
+        rows = quota.collect_usage(False, self.state, NOW, providers=POOLS)
+
+        gemini = quota.QuotaWindow(2, 98, self.NATIVE_SESSION_RESET, 18_000)
+        unused = quota.QuotaWindow(0, 100, None, 604_800)
+        self.assertEqual(
+            [(row.name, row.window, row.error) for row in rows],
+            [
+                ("antigravity", gemini, None),
+                ("antigravity_claude", unused, None),
+            ],
+        )
+        self.assertEqual(
+            quota.load_antigravity_cache(self.cache),
+            quota.AntigravityUsage(gemini, NOW, unused),
+        )
+        self.assertEqual(self.calls.read_text(encoding="ascii"), "usage\n" * 2)

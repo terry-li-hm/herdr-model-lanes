@@ -10,13 +10,15 @@ tightest third-party (Claude/GPT) window when such a group is reported.
 The CSRF token never appears in argv constructed by this helper, logs,
 caches, stdout errors, exception messages, or files. The legacy reader
 uses only already-running servers and skips TLS verification only for
-127.0.0.1. The opt-in public-pro source invokes the fixed native CLI
-launcher instead, without discovering servers or reading credentials.
-"""
+127.0.0.1. Without a public-pro marker the fixed native CLI launcher
+(``~/.local/bin/agy usage --json``) is asked first and the local reader
+is only the fallback. The opt-in public-pro source invokes the same
+launcher alone, without discovering servers or reading credentials."""
 
 from __future__ import annotations
 
 import json
+import os
 import re
 import ssl
 import subprocess
@@ -25,6 +27,7 @@ import time
 import urllib.request
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+from pathlib import Path
 from urllib.error import URLError
 from urllib.parse import urlparse
 
@@ -40,6 +43,7 @@ FETCH_TIMEOUT_SECS = 5
 PS_TIMEOUT_SECS = 3
 LSOF_TIMEOUT_SECS = 3
 MAX_RESPONSE_BYTES = 1 << 20
+NATIVE_LAUNCHER = Path(".local") / "bin" / "agy"
 USER_AGENT = f"herdr-model-lanes/{PLUGIN_VERSION} (Antigravity usage helper)"
 CONNECT_PATH = "/exa.language_server_pb.LanguageServerService/RetrieveUserQuotaSummary"
 LOOPBACK_HOST = "127.0.0.1"
@@ -305,14 +309,27 @@ def discover_servers(
     return found
 
 
+def _native_launcher_available() -> bool:
+    """True when the fixed native CLI launcher is a user-executable file."""
+    try:
+        launcher = Path.home() / NATIVE_LAUNCHER
+        return launcher.is_file() and os.access(launcher, os.X_OK)
+    except (OSError, RuntimeError):
+        return False
+
+
 def probe_available(
     ps_output: str | None = None,
     lsof_for_pid: Callable[[int], str] | None = None,
 ) -> bool:
-    """Expose explicit source selections, otherwise detect a local quota server."""
+    """Expose explicit source selections, otherwise detect a way to read quota."""
     if selected_source() is not Source.LEGACY:
         # An unavailable launcher or invalid marker should show n/a without
         # probing for another account's server.
+        return True
+    if _native_launcher_available():
+        # The native CLI answers without a running session, so no server
+        # needs to be discovered.
         return True
     try:
         return bool(discover_servers(ps_output=ps_output, lsof_for_pid=lsof_for_pid))
@@ -424,7 +441,12 @@ def main() -> int:
     try:
         source = selected_source()
         if source is Source.LEGACY:
-            payload = fetch_from_local()
+            try:
+                payload = fetch_public_pro()
+            except PublicProError:
+                # The native CLI is unavailable or unusable on this host;
+                # only then ask an already-running local server.
+                payload = fetch_from_local()
         elif source is Source.PUBLIC_PRO:
             payload = {**fetch_public_pro(), "source": source.value}
         else:

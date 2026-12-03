@@ -599,8 +599,9 @@ def _parse_antigravity_window(value: object, field: str) -> QuotaWindow | None:
 
 
 def _antigravity_reset_is_valid(window: QuotaWindow, source: Source) -> bool:
-    if source is not Source.PUBLIC_PRO:
-        return window.resets_at is not None
+    # The same rule applies to every source: a legacy reading may now come
+    # from the native CLI, whose fully unused bucket has no countdown.
+    del source
     if window.resets_at is None:
         return (window.used_percent, window.remaining_percent) == (0, 100)
     return window.resets_at > 0

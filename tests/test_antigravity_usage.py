@@ -5,13 +5,16 @@ import tempfile
 import unittest
 import urllib.request
 from pathlib import Path
+from typing import ClassVar
 from unittest import mock
 from urllib.error import URLError
 
 import antigravity_usage as helper
+from antigravity_cli_source import PublicProError, parse_usage
 
 SYNTHETIC_CSRF = "synthetic-csrf-token-for-tests"
 FIXTURES = Path("tests/fixtures/antigravity")
+NATIVE_FIXTURE = Path("tests/fixtures/agy-usage-native.json")
 APP_PS = (
     "42389 /Applications/Antigravity.app/Contents/Resources/bin/language_server "
     f"--csrf_token {SYNTHETIC_CSRF} --app_data_dir antigravity --https_server_port 0\n"
@@ -232,6 +235,43 @@ class DiscoveryTests(unittest.TestCase):
             helper.probe_available(ps_output=IDE_PS, lsof_for_pid=lambda _pid: LSOF)
         )
 
+    def test_legacy_probe_is_true_with_executable_launcher_and_no_discovery(
+        self,
+    ) -> None:
+        home = tempfile.TemporaryDirectory(prefix="herdr-native-home-")
+        self.addCleanup(home.cleanup)
+        launcher = Path(home.name) / ".local" / "bin" / "agy"
+        launcher.parent.mkdir(parents=True)
+        launcher.write_text("#!/bin/sh\nexit 2\n", encoding="ascii")
+        launcher.chmod(0o755)
+        with (
+            mock.patch.dict(os.environ, {"HOME": home.name}),
+            mock.patch.object(
+                helper, "discover_servers", wraps=helper.discover_servers
+            ) as discover,
+        ):
+            self.assertIs(helper.selected_source(), helper.Source.LEGACY)
+            # An executable launcher answers without any server discovery.
+            self.assertTrue(helper.probe_available())
+            discover.assert_not_called()
+            # A launcher the user cannot run is no launcher at all.
+            launcher.chmod(0o644)
+            self.assertTrue(
+                helper.probe_available(ps_output=APP_PS, lsof_for_pid=lambda _pid: LSOF)
+            )
+            self.assertFalse(helper.probe_available(ps_output=""))
+            self.assertEqual(discover.call_count, 2)
+
+    def test_legacy_probe_is_false_without_launcher_or_server(self) -> None:
+        # The module HOME has no ~/.local/bin/agy and no marker.
+        self.assertIs(helper.selected_source(), helper.Source.LEGACY)
+        self.assertFalse(
+            helper.probe_available(
+                ps_output=APP_PS + IDE_PS, lsof_for_pid=lambda _pid: ""
+            )
+        )
+        self.assertFalse(helper.probe_available(ps_output=""))
+
     def test_skips_app_server_without_csrf(self) -> None:
         line = (
             "42389 /Applications/Antigravity.app/bin/language_server "
@@ -354,12 +394,36 @@ class FetchTests(unittest.TestCase):
 
 
 class MainTests(unittest.TestCase):
+    NATIVE_WINDOWS: ClassVar[dict] = {
+        "gemini": {
+            "used_percent": 2,
+            "remaining_percent": 98,
+            "resets_at": "2026-12-04T03:02:20Z",
+            "window_seconds": 18_000,
+        },
+        "third_party": {
+            "used_percent": 0,
+            "remaining_percent": 100,
+            "resets_at": None,
+            "window_seconds": 604_800,
+        },
+    }
+
+    def _native_windows(self) -> dict:
+        captured = NATIVE_FIXTURE.read_text(encoding="utf-8")
+        return parse_usage(json.loads(captured))
+
     def test_main_prints_json_and_never_csrf(self) -> None:
         payload = json.loads(
             (FIXTURES / "quota-summary-weekly.json").read_text(encoding="utf-8")
         )
         server = helper.LocalServer(42389, 63842, SYNTHETIC_CSRF, "app")
         with (
+            mock.patch.object(
+                helper,
+                "fetch_public_pro",
+                side_effect=PublicProError("Antigravity public-pro CLI unavailable"),
+            ) as native,
             mock.patch.object(helper, "discover_servers", return_value=[server]),
             mock.patch.object(
                 helper, "fetch_quota", return_value=helper.parse_quota_summary(payload)
@@ -369,11 +433,131 @@ class MainTests(unittest.TestCase):
         ):
             rc = helper.main()
 
+        self.assertIs(helper.selected_source(), helper.Source.LEGACY)
+        native.assert_called_once_with()
         self.assertEqual(rc, 0)
         self.assertNotIn(SYNTHETIC_CSRF, stdout.getvalue())
         self.assertNotIn(SYNTHETIC_CSRF, stderr.getvalue())
         self.assertEqual(
             json.loads(stdout.getvalue())["gemini"]["remaining_percent"], 42
+        )
+
+    def test_legacy_main_prints_native_cli_windows_without_local_fallback(
+        self,
+    ) -> None:
+        with (
+            mock.patch.object(
+                helper, "fetch_public_pro", return_value=self._native_windows()
+            ) as native,
+            mock.patch.object(
+                helper,
+                "fetch_from_local",
+                side_effect=AssertionError("unexpected local server read"),
+            ) as local,
+            mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
+            mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
+        ):
+            rc = helper.main()
+
+        self.assertEqual(rc, 0)
+        native.assert_called_once_with()
+        local.assert_not_called()
+        self.assertEqual(stderr.getvalue(), "")
+        payload = json.loads(stdout.getvalue())
+        self.assertNotIn("source", payload)
+        self.assertEqual(payload, self.NATIVE_WINDOWS)
+
+    def test_legacy_main_falls_back_to_local_server_when_cli_fails(self) -> None:
+        local = {
+            "gemini": {
+                **self.NATIVE_WINDOWS["gemini"],
+                "remaining_percent": 42,
+                "used_percent": 58,
+            }
+        }
+        for failure in (
+            "Antigravity public-pro CLI unavailable",
+            "Antigravity public-pro CLI usage failed",
+            "Antigravity public-pro CLI returned invalid JSON",
+        ):
+            with (
+                self.subTest(failure=failure),
+                mock.patch.object(
+                    helper, "fetch_public_pro", side_effect=PublicProError(failure)
+                ) as native,
+                mock.patch.object(
+                    helper, "fetch_from_local", return_value=local
+                ) as fallback,
+                mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
+                mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            ):
+                rc = helper.main()
+
+            self.assertEqual(rc, 0)
+            native.assert_called_once_with()
+            fallback.assert_called_once_with()
+            self.assertEqual(stderr.getvalue(), "")
+            self.assertEqual(json.loads(stdout.getvalue()), local)
+
+    def test_legacy_main_exits_one_with_local_message_when_both_fail(self) -> None:
+        with (
+            mock.patch.object(
+                helper, "fetch_public_pro", side_effect=PublicProError("unused")
+            ),
+            mock.patch.object(
+                helper,
+                "fetch_from_local",
+                side_effect=helper.AntigravityUsageError(
+                    "no local Antigravity quota server is running"
+                ),
+            ),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
+            mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
+        ):
+            rc = helper.main()
+
+        self.assertEqual(rc, 1)
+        self.assertEqual(stdout.getvalue(), "")
+        self.assertEqual(
+            stderr.getvalue(),
+            "antigravity usage error: no local Antigravity quota server is running\n",
+        )
+
+    def test_public_pro_main_never_reads_a_local_server(self) -> None:
+        home = tempfile.TemporaryDirectory(prefix="herdr-public-pro-home-")
+        self.addCleanup(home.cleanup)
+        marker = (
+            Path(home.name) / ".config" / "herdr-model-lanes" / "antigravity-public-pro"
+        )
+        marker.parent.mkdir(parents=True)
+        marker.write_text("public-pro\n", encoding="ascii")
+        marker.chmod(0o600)
+        with (
+            mock.patch.dict(os.environ, {"HOME": home.name}),
+            mock.patch.object(
+                helper, "fetch_public_pro", return_value=self._native_windows()
+            ) as native,
+            mock.patch.object(
+                helper,
+                "fetch_from_local",
+                side_effect=AssertionError("unexpected local server read"),
+            ) as local,
+            mock.patch.object(
+                helper, "discover_servers", side_effect=AssertionError("ps")
+            ),
+            mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
+            mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
+        ):
+            self.assertIs(helper.selected_source(), helper.Source.PUBLIC_PRO)
+            rc = helper.main()
+
+        self.assertEqual(rc, 0)
+        native.assert_called_once_with()
+        local.assert_not_called()
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(
+            json.loads(stdout.getvalue()),
+            {**self.NATIVE_WINDOWS, "source": "cli-public-pro"},
         )
 
 

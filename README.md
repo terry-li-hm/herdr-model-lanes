@@ -106,14 +106,15 @@ boundary for Antigravity: it discovers a same-user Antigravity.app
 reads the CSRF token from that process's argv when present, and POSTs
 `RetrieveUserQuotaSummary` to `127.0.0.1` only. The CSRF token never appears
 in argv constructed by this plugin, logs, caches, or errors. Self-signed TLS
-is accepted only for that loopback host. The helper does **not** spawn `agy`
-or the desktop app; if neither is already running, Antigravity displays as
-`Ag n/a`. The `Ag` segment uses the same `!`/`!!`/`~` rules and 30-minute
+is accepted only for that loopback host. That local read is the fallback:
+the helper first runs `~/.local/bin/agy usage --json`, as the paragraph below
+sets out, and never starts the desktop app. If both reads fail, Antigravity
+displays as `Ag n/a`. The `Ag` segment uses the same `!`/`!!`/`~` rules and 30-minute
 cadence as Grok, and the router uses the tightest Gemini bucket (weekly, or
 five-hour when that is more constrained). Claude/GPT buckets on the same
 plan are not the routing window because a default `agy` session spends Gemini.
 
-On hosts with a separate, public-only Pro launcher, an owner-only regular file at `~/.config/herdr-model-lanes/antigravity-public-pro` containing `public-pro` selects the launcher's `~/.local/bin/agy usage --json` output as the sole quota source. Provision and verify the account-specific launcher before selecting it. This mode refreshes successful readings on demand after five minutes and never selects a running session by process or reuses the former account's cache. Existing status lines continue rendering their own subscriptions without updating the shared reading. A fully unused bucket can show 100 percent with no reset countdown.
+On hosts with a separate, public-only Pro launcher, an owner-only regular file at `~/.config/herdr-model-lanes/antigravity-public-pro` containing `public-pro` selects the launcher's `~/.local/bin/agy usage --json` output as the sole quota source. Provision and verify the account-specific launcher before selecting it. This mode refreshes successful readings on demand after five minutes and never selects a running session by process or reuses the former account's cache. Existing status lines continue rendering their own subscriptions without updating the shared reading. A fully unused bucket can show 100 percent with no reset countdown. Without the marker, the reader instead asks `~/.local/bin/agy usage --json` first and falls back to an already-running local server only when that CLI read fails.
 
 Kimi Code quota comes from the bundled `kimi_usage.py` helper in the same
 shape. It is the sole credential boundary for Kimi Code: the key is looked
