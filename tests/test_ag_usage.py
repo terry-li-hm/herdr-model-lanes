@@ -657,6 +657,179 @@ class UsageCommandTests(HermeticUsageTests):
         self.assertIn("ag usage", stdout.getvalue())
 
 
+class ScopedUsageTests(HermeticUsageTests):
+    def test_scope_skips_all_excluded_provider_work(self) -> None:
+        self.stub_refresh("antigravity", ANTIGRAVITY_CLAUDE)
+        credit = quota.CodexResetCredit(NOW + 3_600)
+        self.stub_refresh(
+            "codex", quota.CodexUsage(CODEX_OK.weekly, NOW, "pro", (credit,))
+        )
+        resolve = quota._provider_usage_module
+
+        def resolve_selected(name):
+            self.assertEqual(name, "antigravity_usage")
+            return resolve(name)
+
+        excluded = [
+            (quota, "_grok_login_exists"),
+            (quota.glm_usage, "key_available"),
+            (quota.kimi_usage, "key_available"),
+            (quota.cursor_usage, "key_available"),
+            (quota.gemini_app_usage, "usage_report"),
+            (quota.gemini_app_usage, "format_report"),
+            (quota, "_load_attempt"),
+            (Path, "home"),
+            (Path, "stat"),
+            (Path, "open"),
+            (quota.os, "open"),
+            (quota.subprocess, "Popen"),
+        ]
+        for provider in ("grok", "glm", "kimi", "cursor"):
+            excluded.extend(
+                (quota, name)
+                for name in (
+                    f"_refresh_{provider}",
+                    f"query_{provider}",
+                    f"load_{provider}_cache",
+                )
+            )
+        keys = ["antigravity", "antigravity_claude", "claude", "codex"]
+        with contextlib.ExitStack() as stack:
+            resolver = stack.enter_context(
+                mock.patch.object(
+                    quota, "_provider_usage_module", side_effect=resolve_selected
+                )
+            )
+            spies = [
+                stack.enter_context(
+                    mock.patch.object(obj, name, side_effect=AssertionError(name))
+                )
+                for obj, name in excluded
+            ]
+            first = self.run_usage(["--json", "--providers", *keys])
+            second = self.run_usage(
+                ["--json", "--refresh", "--providers", *reversed(keys), *keys]
+            )
+
+        self.assertEqual(first, second)
+        code, out = first
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual(set(payload), {"providers"})
+        self.assertEqual(set(payload["providers"]), set(keys))
+        codex = payload["providers"]["codex"]
+        self.assertEqual(codex["available_reset_credits"], 1)
+        self.assertEqual(codex["next_reset_credit_expires_at"], credit.expires_at)
+        self.assertEqual(codex["reset_credits"][0]["expires_at"], credit.expires_at)
+        for provider in ("codex", "claude", "antigravity"):
+            self.assertEqual(self.calls[provider], [False, True])
+        self.assertEqual(resolver.call_args_list, [mock.call("antigravity_usage")] * 2)
+        for spy in spies:
+            spy.assert_not_called()
+
+    def test_antigravity_rows_are_independently_selectable(self) -> None:
+        third_party_only = quota.AntigravityUsage(
+            None, NOW, ANTIGRAVITY_CLAUDE.third_party
+        )
+        cases = (
+            (ANTIGRAVITY_CLAUDE, {"antigravity": 90}, 0),
+            (ANTIGRAVITY_CLAUDE, {"antigravity_claude": 60}, 0),
+            (third_party_only, {"antigravity_claude": 60}, 0),
+            (ANTIGRAVITY_CLAUDE, {"antigravity": 90, "antigravity_claude": 60}, 0),
+            (ANTIGRAVITY_OK, {"antigravity_claude": None}, 1),
+        )
+        for usage, expected, status in cases:
+            with self.subTest(usage=usage, expected=expected):
+                self.calls["antigravity"].clear()
+                self.stub_refresh("antigravity", usage)
+                with mock.patch.object(
+                    quota.antigravity_usage, "probe_available", return_value=True
+                ) as probe:
+                    code, out = self.run_usage(["--json", "--providers", *expected])
+
+                self.assertEqual(code, status)
+                self.assertEqual(
+                    {
+                        name: row["remaining_percent"]
+                        for name, row in json.loads(out)["providers"].items()
+                    },
+                    expected,
+                )
+                probe.assert_called_once_with()
+                self.assertEqual(self.calls["antigravity"], [False])
+        for name, calls in self.calls.items():
+            if name != "antigravity":
+                self.assertEqual(calls, [], name)
+
+    def test_scope_preserves_evidence_and_uses_only_selected_rows_for_status(self) -> None:
+        exhausted = quota.AntigravityUsage(None, NOW, window(100, 0, -1, 18_000))
+        self.stub_refresh("antigravity", exhausted, error="cached fallback", stale=True)
+        self.stub_refresh("claude", None, error="Claude offline")
+        argv = ["--json", "--providers", "antigravity_claude", "claude"]
+
+        code, out = self.run_usage(argv)
+        self.assertEqual(code, 0)
+        expected = {
+            "antigravity_claude": {
+                "remaining_percent": 0,
+                "resets_at": NOW - 1,
+                "stale": True,
+                "error": "cached fallback",
+            },
+            "claude": {
+                "remaining_percent": None,
+                "resets_at": None,
+                "stale": False,
+                "error": "Claude offline",
+            },
+        }
+        self.assertEqual(json.loads(out), {"providers": expected})
+
+        self.stub_refresh("antigravity", None, error="Antigravity offline")
+        code, out = self.run_usage(argv)
+        self.assertEqual(code, 1)
+        expected["antigravity_claude"] = {
+            "remaining_percent": None,
+            "resets_at": None,
+            "stale": False,
+            "error": "Antigravity offline",
+        }
+        self.assertEqual(json.loads(out), {"providers": expected})
+        self.assertEqual(self.calls["codex"], [])
+
+    def test_invalid_scope_is_rejected_before_runtime(self) -> None:
+        cases = (
+            (["--providers"], "expected at least one argument"),
+            (["--providers", ""], "invalid choice"),
+            (["--providers", "codex", "gemini_app"], "invalid choice"),
+            (["--plan", "--providers", "codex"], "not allowed with argument --plan"),
+        )
+        with mock.patch.object(quota, "_run_usage", side_effect=AssertionError) as run:
+            for argv, diagnostic in cases:
+                with self.subTest(argv=argv):
+                    stderr = io.StringIO()
+                    with contextlib.redirect_stderr(stderr):
+                        self.assertEqual(self.run_usage(argv), (2, ""))
+                    self.assertIn(diagnostic, stderr.getvalue())
+
+        run.assert_not_called()
+
+    def test_unfiltered_usage_still_reads_every_source_and_the_web_app(self) -> None:
+        self.stub_refresh("antigravity", ANTIGRAVITY_CLAUDE)
+        app_report = {"status": "available"}
+        with mock.patch.object(
+            quota.gemini_app_usage, "usage_report", return_value=app_report
+        ) as report:
+            code, out = self.run_usage(["--json"])
+
+        self.assertEqual(code, 0)
+        payload = json.loads(out)
+        self.assertEqual(set(payload["providers"]), {*self.calls, "antigravity_claude"})
+        self.assertEqual(payload["gemini_app"], app_report)
+        self.assertEqual(self.calls, {name: [False] for name in self.calls})
+        report.assert_called_once_with(Path(self.tmp.name), NOW, plan=False)
+
+
 MAIN_PROFILE = ".claude-account6"
 WEEK = quota.ROUTE_WINDOW_SECONDS
 # Observed at NOW with half a week left: an exactly representable 50.0 percent.
@@ -1714,8 +1887,12 @@ code = quota.main(['ag', 'usage', sys.argv[1]])
 assert not providers.intersection(sys.modules), providers.intersection(sys.modules)
 raise SystemExit(code)
 """
-    usage_line = b"usage: ag usage [-h] [--json] [--refresh] [--plan]\n"
-    help_text = b"""usage: ag usage [-h] [--json] [--refresh] [--plan]
+    usage_line = (
+        b"usage: ag usage [-h] [--json] [--refresh]\n"
+        b"                [--plan | --providers PROVIDER [PROVIDER ...]]\n"
+    )
+    help_text = b"""usage: ag usage [-h] [--json] [--refresh]
+                [--plan | --providers PROVIDER [PROVIDER ...]]
 
 Print one row per configured provider with remaining percentage and reset
 time. Providers: Codex, Claude, Grok, GLM, Antigravity, Kimi Code, Cursor. A
@@ -1725,10 +1902,15 @@ surplus. For surplus, work down the ready, verifiable job list; do not create
 work for quota alone. Capacity is not demand.
 
 options:
-  -h, --help  show this help message and exit
-  --json      Emit a stable machine-readable object instead of rows
-  --refresh   Bypass each reader's cache and query the provider now
-  --plan      Add planning states and a quota-capacity recommendation
+  -h, --help            show this help message and exit
+  --json                Emit a stable machine-readable object instead of rows
+  --refresh             Bypass each reader's cache and query the provider now
+  --plan                Add planning states and a quota-capacity
+                        recommendation
+  --providers PROVIDER [PROVIDER ...]
+                        Read only the selected quota rows, without the Gemini
+                        web app. Choices: codex, claude, grok, glm,
+                        antigravity, antigravity_claude, kimi, cursor
 """
     for flag, code, stdout, stderr in (
         ("--help", 0, help_text, b""),

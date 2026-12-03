@@ -270,7 +270,9 @@ each reader's cache. A failed provider prints `n/a` with its error without
 suppressing the others; the exit code is nonzero only if every provider
 fails or the invocation is invalid.
 
-`ag usage --plan` adds a read-only planning state to every row. `unknown`
+Use `ag usage --json --providers codex claude antigravity antigravity_claude` to read only those quota rows. This skips all other provider checks and the separate Gemini web app meter. The two Antigravity rows share one reading. Without `--providers`, the report still covers all configured sources.
+
+`ag usage --plan` takes the full report and adds a read-only planning state to every row. `unknown`
 means the window is missing, stale, expired, or has no reset time. `surplus`
 means a window longer than 48 hours resets within the next 48 hours and has
 a positive remaining quota share at least twice its remaining time share.

@@ -13,6 +13,17 @@ from __future__ import annotations
 import argparse
 import sys
 
+_USAGE_PROVIDER_KEYS = (
+    "codex",
+    "claude",
+    "grok",
+    "glm",
+    "antigravity",
+    "antigravity_claude",
+    "kimi",
+    "cursor",
+)
+
 
 def _usage_parser(*, add_help: bool = True) -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
@@ -39,10 +50,19 @@ def _usage_parser(*, add_help: bool = True) -> argparse.ArgumentParser:
         action="store_true",
         help="Bypass each reader's cache and query the provider now",
     )
-    parser.add_argument(
+    scope = parser.add_mutually_exclusive_group()
+    scope.add_argument(
         "--plan",
         action="store_true",
         help="Add planning states and a quota-capacity recommendation",
+    )
+    scope.add_argument(
+        "--providers",
+        nargs="+",
+        choices=_USAGE_PROVIDER_KEYS,
+        metavar="PROVIDER",
+        help="Read only the selected quota rows, without the Gemini web app. "
+        "Choices: %(choices)s",
     )
     return parser
 
@@ -2641,8 +2661,10 @@ def _grok_login_exists() -> bool:
 # ---------------------------------------------------------------------------
 
 
-def collect_usage(force: bool, state_dir: Path, now: int) -> list[UsageRow]:
-    """Read each configured provider through its existing cached reader."""
+def collect_usage(
+    force: bool, state_dir: Path, now: int, *, providers: set[str] | None = None
+) -> list[UsageRow]:
+    """Read the selected configured providers through their existing cached readers."""
     specs = (
         (
             "codex",
@@ -2674,7 +2696,7 @@ def collect_usage(force: bool, state_dir: Path, now: int) -> list[UsageRow]:
         (
             "glm",
             "GLM 5h (Gl)",
-            _provider_usage_module("glm_usage").key_available,
+            lambda: _provider_usage_module("glm_usage").key_available(),
             _refresh_glm,
             GLM_CACHE_FILENAME,
             lambda usage: usage.five_hour,
@@ -2683,7 +2705,7 @@ def collect_usage(force: bool, state_dir: Path, now: int) -> list[UsageRow]:
         (
             "antigravity",
             "Antigravity Gemini (Ag)",
-            _provider_usage_module("antigravity_usage").probe_available,
+            lambda: _provider_usage_module("antigravity_usage").probe_available(),
             _refresh_antigravity,
             ANTIGRAVITY_CACHE_FILENAME,
             lambda usage: usage.gemini,
@@ -2692,7 +2714,7 @@ def collect_usage(force: bool, state_dir: Path, now: int) -> list[UsageRow]:
         (
             "kimi",
             "Kimi coding (Km)",
-            _provider_usage_module("kimi_usage").key_available,
+            lambda: _provider_usage_module("kimi_usage").key_available(),
             _refresh_kimi,
             KIMI_CACHE_FILENAME,
             lambda usage: usage.coding,
@@ -2701,7 +2723,7 @@ def collect_usage(force: bool, state_dir: Path, now: int) -> list[UsageRow]:
         (
             "cursor",
             "Cursor monthly (Cu)",
-            _provider_usage_module("cursor_usage").key_available,
+            lambda: _provider_usage_module("cursor_usage").key_available(),
             _refresh_cursor,
             CURSOR_CACHE_FILENAME,
             lambda usage: usage.monthly,
@@ -2710,7 +2732,11 @@ def collect_usage(force: bool, state_dir: Path, now: int) -> list[UsageRow]:
     )
     rows = []
     for name, label, configured, refresh_fn, cache_name, window_of, command in specs:
-        if not configured():
+        include_row = providers is None or name in providers
+        include_third_party = name == "antigravity" and (
+            providers is None or "antigravity_claude" in providers
+        )
+        if not (include_row or include_third_party) or not configured():
             continue
         try:
             usage, stale, error = refresh_fn(
@@ -2718,35 +2744,34 @@ def collect_usage(force: bool, state_dir: Path, now: int) -> list[UsageRow]:
             )
         except Exception as exc:  # noqa: BLE001 - one reader's bug must not hide the others
             usage, stale, error = None, False, type(exc).__name__
-        rows.append(
-            UsageRow(
-                name,
-                label,
-                window_of(usage) if usage is not None else None,
-                stale,
-                error,
-                reset_credits=(
-                    _active_reset_credits(usage.reset_credits, now)
-                    if name == "codex" and usage is not None
-                    else ()
-                ),
-            )
-        )
-        if (
-            name == "antigravity"
-            and usage is not None
-            and usage.third_party is not None
-        ):
-            # The Claude/GPT pool rides the same reading; no second refresh.
+        if include_row:
             rows.append(
                 UsageRow(
-                    "antigravity_claude",
-                    "Antigravity Claude (AgC)",
-                    usage.third_party,
+                    name,
+                    label,
+                    window_of(usage) if usage is not None else None,
                     stale,
                     error,
+                    reset_credits=(
+                        _active_reset_credits(usage.reset_credits, now)
+                        if name == "codex" and usage is not None
+                        else ()
+                    ),
                 )
             )
+        if include_third_party:
+            # Share the reading; report n/a for a missing pool only if requested.
+            third_party = usage.third_party if usage is not None else None
+            if third_party is not None or providers is not None:
+                rows.append(
+                    UsageRow(
+                        "antigravity_claude",
+                        "Antigravity Claude (AgC)",
+                        third_party,
+                        stale,
+                        error,
+                    )
+                )
     return rows
 
 
@@ -3223,7 +3248,7 @@ def _usage_recommendation(rows: list[UsageRow], now: int) -> str:
 
 
 def usage_command(argv: list[str], now: int | None = None) -> int:
-    """``ag usage [--json] [--refresh] [--plan]``: provider quota rows."""
+    """Print provider quota rows, optionally scoped to selected providers."""
     return _run_usage(_usage_parser().parse_args(argv), now=now)
 
 
@@ -3236,9 +3261,13 @@ def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
     if state_dir is None:  # defensive: _ensure_ag_state_dir always sets one
         print("ag usage: no state dir", file=sys.stderr)
         return 1
-    rows = collect_usage(args.refresh, state_dir, now)
-    app_usage = _provider_usage_module("gemini_app_usage")
-    app_report = app_usage.usage_report(state_dir, app_now, plan=args.plan)
+    app_report = None
+    if args.providers is None:
+        rows = collect_usage(args.refresh, state_dir, now)
+        app_usage = _provider_usage_module("gemini_app_usage")
+        app_report = app_usage.usage_report(state_dir, app_now, plan=args.plan)
+    else:
+        rows = collect_usage(args.refresh, state_dir, now, providers=set(args.providers))
     codex_credits = next(
         (
             _active_reset_credits(row.reset_credits, now)
