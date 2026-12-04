@@ -783,8 +783,6 @@ class ScopedUsageTests(HermeticUsageTests):
             (quota.glm_usage, "key_available"),
             (quota.kimi_usage, "key_available"),
             (quota.cursor_usage, "key_available"),
-            (quota.gemini_app_usage, "usage_report"),
-            (quota.gemini_app_usage, "format_report"),
             (quota, "_load_attempt"),
             (Path, "home"),
             (Path, "stat"),
@@ -922,20 +920,16 @@ class ScopedUsageTests(HermeticUsageTests):
 
         run.assert_not_called()
 
-    def test_unfiltered_usage_still_reads_every_source_and_the_web_app(self) -> None:
+    def test_unfiltered_usage_reads_every_provider_source(self) -> None:
         self.stub_refresh("antigravity", ANTIGRAVITY_CLAUDE)
-        app_report = {"status": "available"}
-        with mock.patch.object(
-            quota.gemini_app_usage, "usage_report", return_value=app_report
-        ) as report:
-            code, out = self.run_usage(["--json"])
+
+        code, out = self.run_usage(["--json"])
 
         self.assertEqual(code, 0)
         payload = json.loads(out)
         self.assertEqual(set(payload["providers"]), {*self.calls, "antigravity_claude"})
-        self.assertEqual(payload["gemini_app"], app_report)
+        self.assertNotIn("gemini_app", payload)
         self.assertEqual(self.calls, {name: [False] for name in self.calls})
-        report.assert_called_once_with(Path(self.tmp.name), NOW, plan=False)
 
 
 MAIN_PROFILE = ".claude-account6"
@@ -1947,8 +1941,7 @@ def test_usage_help_and_invalid_flag_leave_provider_modules_unloaded() -> None:
 import sys
 import herdr_model_lanes as quota
 
-providers = {'antigravity_usage', 'cursor_usage', 'gemini_app_usage',
-             'glm_usage', 'kimi_usage'}
+providers = {'antigravity_usage', 'cursor_usage', 'glm_usage', 'kimi_usage'}
 assert not providers.intersection(sys.modules), providers.intersection(sys.modules)
 code = quota.main(['ag', 'usage', sys.argv[1]])
 assert not providers.intersection(sys.modules), providers.intersection(sys.modules)
@@ -1975,9 +1968,9 @@ options:
   --plan                Add planning states and a quota-capacity
                         recommendation
   --providers PROVIDER [PROVIDER ...]
-                        Read only the selected quota rows, without the Gemini
-                        web app. Choices: codex, claude, grok, glm,
-                        antigravity, antigravity_claude, kimi, cursor
+                        Read only the selected quota rows. Choices: codex,
+                        claude, grok, glm, antigravity, antigravity_claude,
+                        kimi, cursor
 """
     for flag, code, stdout, stderr in (
         ("--help", 0, help_text, b""),

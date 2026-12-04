@@ -61,8 +61,7 @@ def _usage_parser(*, add_help: bool = True) -> argparse.ArgumentParser:
         nargs="+",
         choices=_USAGE_PROVIDER_KEYS,
         metavar="PROVIDER",
-        help="Read only the selected quota rows, without the Gemini web app. "
-        "Choices: %(choices)s",
+        help="Read only the selected quota rows. Choices: %(choices)s",
     )
     return parser
 
@@ -97,7 +96,6 @@ from typing import BinaryIO, NoReturn
 _PROVIDER_USAGE_MODULES = {
     "antigravity_usage",
     "cursor_usage",
-    "gemini_app_usage",
     "glm_usage",
     "kimi_usage",
 }
@@ -3268,22 +3266,18 @@ def usage_command(argv: list[str], now: int | None = None) -> int:
 
 
 def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
-    app_now = time.time() if now is None else now
     if now is None:
-        now = int(app_now)
+        now = int(time.time())
     _ensure_ag_state_dir()
     state_dir = state_dir_from_env()
     if state_dir is None:  # defensive: _ensure_ag_state_dir always sets one
         print("ag usage: no state dir", file=sys.stderr)
         return 1
-    app_report = None
     if args.providers is None:
         if args.plan:
             rows = collect_usage(args.refresh, state_dir, now, prefer_weekly=args.plan)
         else:
             rows = collect_usage(args.refresh, state_dir, now)
-        app_usage = _provider_usage_module("gemini_app_usage")
-        app_report = app_usage.usage_report(state_dir, app_now, plan=args.plan)
     else:
         if args.plan:
             rows = collect_usage(
@@ -3352,8 +3346,6 @@ def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
             payload["claude_main_pace"] = _claude_main_pace_payload(pace)
         if fable_anomaly is not None:
             payload["fable_anomaly"] = asdict(fable_anomaly)
-        if app_report is not None:
-            payload["gemini_app"] = app_report
         print(json.dumps(payload, indent=2))
     else:
         for row in rows:
@@ -3393,8 +3385,6 @@ def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
             for line in _claude_main_pace_lines(pace, fable_anomaly=fable_anomaly):
                 print(line)
             print(_usage_recommendation(rows, now))
-        if app_report is not None:
-            print(app_usage.format_report(app_report))
     if all(row.window is None for row in rows):
         return 1
     return 0
@@ -3413,11 +3403,6 @@ def ag_command(
             return usage_command(argv[1:], now=now)
         except SystemExit as exc:
             return int(exc.code or 0)
-    if argv[:1] == ["gemini-app"]:
-        _ensure_ag_state_dir()
-        return _provider_usage_module("gemini_app_usage").command(
-            argv[1:], state_dir_from_env(), now=now
-        )
     parser = _ag_parser()
     try:
         args = parser.parse_args(argv)
@@ -3524,8 +3509,8 @@ def main(argv: list[str]) -> int:
         return 0
     if argv[0] not in {"refresh", "clear", "route", "ag"}:
         argv = ["refresh", *argv]
-    if argv[0] == "ag" and argv[1:2] in (["usage"], ["gemini-app"]):
-        # These subcommands have their own flags, separate from the picker.
+    if argv[0] == "ag" and argv[1:2] == ["usage"]:
+        # Usage has its own flags, separate from the picker.
         return ag_command(argv[1:])
     try:
         args = parser.parse_args(argv)

@@ -273,7 +273,7 @@ each reader's cache. A failed provider prints `n/a` with its error without
 suppressing the others; the exit code is nonzero only if every provider
 fails or the invocation is invalid.
 
-Use `ag usage --json --providers codex claude antigravity antigravity_claude` to read only those quota rows. This skips all other provider checks and the separate Gemini web app meter. The two Antigravity rows share one reading. Without `--providers`, the report still covers all configured sources.
+Use `ag usage --json --providers codex claude antigravity antigravity_claude` to read only those quota rows. This skips all other provider checks. The two Antigravity rows share one reading. Without `--providers`, the report still covers all configured sources.
 
 `ag usage --plan` takes the full report and adds a read-only planning state to every row. `unknown`
 means the window is missing, stale, expired, or has no reset time. `surplus`
@@ -291,39 +291,6 @@ includes `recommendation`.
 
 Kill rule: if Herdr's plugin action log shows no `route` invocation in the
 two weeks after landing, delete the route action.
-
-### Manual Gemini web app meter
-
-If you're authorized to use the consumer Gemini web app, verify the active
-account on its official usage page and enter only the displayed percentages
-**used** (integers from 0 to 100), reset times, and extra-usage setting
-(`off`, `on`, or `unknown`). Replace these example values with your reading:
-
-```sh
-ag gemini-app record --current-used 17 --weekly-used 42 \
-  --current-reset 2026-07-13T14:00:00-04:00 --weekly-reset 2026-07-14T12:00:00-04:00 \
-  --extra-usage off --observed-at 2026-07-13T12:00:00-04:00
-```
-
-Use ISO-8601 timestamps with an explicit offset (`Z` also works). Observation
-time defaults to now and may be up to 60 seconds ahead. Resets must follow the
-observation and be within 5 hours and 7 days respectively, with a 5-minute
-tolerance. Don't submit account details, secrets, or page content.
-
-The meter stores up to 128 observations in `gemini-app/gemini-app-usage.json`
-inside the plugin state directory. The `gemini-app/` directory is mode `0700`;
-its cache and lock files are `0600`. `ag gemini-app` shows the latest reading
-with local times and UTC offsets. `ag gemini-app --json` and
-`ag gemini-app history --json` use UTC; history is oldest first. A reading is
-stale after 60 minutes and each window becomes unknown at its reset. Neither
-historical values nor paid extra usage count toward baseline headroom.
-
-A recorded meter adds a separate Gemini web app line (or `gemini_app` JSON
-object) to `ag usage`, including `--plan`. A corrupt cache shows as unavailable
-with unknown headroom. Even with `--refresh`, the app meter only reads that
-cache. It's not the Antigravity Gemini bucket, isn't shown in the sidebar, and
-never routes or launches work. A near-reset headroom hint is only for existing
-authorized public or synthetic app work, not a reason to start work.
 
 ## Installation
 
