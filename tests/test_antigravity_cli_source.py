@@ -82,9 +82,37 @@ class NativeParserTests(unittest.TestCase):
                 payload = _payload()
                 groups = payload["command"]["data"]["groups"]
                 groups[1 - index]["buckets"].clear()
-                self.assertEqual(set(cli.parse_usage(payload)), {pool})
+                expected = {pool, f"{pool}_weekly"}
+                if pool == "gemini":
+                    expected.add("gemini_session")
+                self.assertEqual(set(cli.parse_usage(payload)), expected)
                 groups[:] = groups[index : index + 1]
-                self.assertEqual(set(cli.parse_usage(payload)), {pool})
+                self.assertEqual(set(cli.parse_usage(payload)), expected)
+
+    def test_session_only_pools_omit_weekly_windows(self) -> None:
+        payload = _payload()
+        gemini, third_party = payload["command"]["data"]["groups"]
+        gemini["buckets"].pop(0)
+        third_party["buckets"] = [
+            {**gemini["buckets"][0], "id": "3p-5h", "remaining_fraction": 0.12}
+        ]
+
+        windows = cli.parse_usage(payload)
+
+        self.assertEqual(
+            set(windows), {"gemini", "gemini_session", "third_party", "third_party_session"}
+        )
+        for pool, remaining in (("gemini", 28), ("third_party", 12)):
+            self.assertEqual(windows[pool], windows[f"{pool}_session"])
+            self.assertEqual(
+                windows[f"{pool}_session"],
+                {
+                    "used_percent": 100 - remaining,
+                    "remaining_percent": remaining,
+                    "resets_at": "2030-01-03T00:00:00Z",
+                    "window_seconds": 18_000,
+                },
+            )
 
     def test_invalid_bucket_fails_the_entire_reading(self) -> None:
         for field, invalid in (
@@ -150,6 +178,7 @@ class LegacyNativeReaderTests(unittest.TestCase):
         "resets_at": None,
     }
     NATIVE_SESSION_RESET = int(datetime(2026, 12, 4, 3, 2, 20, tzinfo=UTC).timestamp())
+    NATIVE_WEEKLY_RESET = int(datetime(2026, 12, 10, 8, 6, 45, tzinfo=UTC).timestamp())
 
     def setUp(self) -> None:
         temporary = tempfile.TemporaryDirectory()
@@ -282,7 +311,14 @@ class LegacyNativeReaderTests(unittest.TestCase):
         )
         self.assertEqual(
             quota.load_antigravity_cache(self.cache),
-            quota.AntigravityUsage(gemini, NOW, third_party),
+            quota.AntigravityUsage(
+                gemini,
+                NOW,
+                third_party,
+                gemini_weekly=quota.QuotaWindow(29, 71, WEEK_RESET, 604_800),
+                gemini_session=gemini,
+                third_party_weekly=third_party,
+            ),
         )
         self.assertNotIn("source", json.loads(self.cache.read_text()))
         self.assertNotIn(
@@ -347,12 +383,26 @@ class LegacyNativeReaderTests(unittest.TestCase):
                     "resets_at": "2026-12-04T03:02:20Z",
                     "window_seconds": 18_000,
                 },
+                "gemini_weekly": {
+                    "used_percent": 2,
+                    "remaining_percent": 98,
+                    "resets_at": "2026-12-10T08:06:45Z",
+                    "window_seconds": 604_800,
+                },
+                "gemini_session": {
+                    "used_percent": 2,
+                    "remaining_percent": 98,
+                    "resets_at": "2026-12-04T03:02:20Z",
+                    "window_seconds": 18_000,
+                },
                 "third_party": {
                     "used_percent": 0,
                     "remaining_percent": 100,
                     "resets_at": None,
                     "window_seconds": 604_800,
                 },
+                "third_party_weekly": {**self.UNUSED, "window_seconds": 604_800},
+                "third_party_session": {**self.UNUSED, "window_seconds": 18_000},
             },
         )
         self.assertTrue(helper.probe_available())
@@ -370,6 +420,14 @@ class LegacyNativeReaderTests(unittest.TestCase):
         )
         self.assertEqual(
             quota.load_antigravity_cache(self.cache),
-            quota.AntigravityUsage(gemini, NOW, unused),
+            quota.AntigravityUsage(
+                gemini,
+                NOW,
+                unused,
+                gemini_weekly=quota.QuotaWindow(2, 98, self.NATIVE_WEEKLY_RESET, 604_800),
+                gemini_session=gemini,
+                third_party_weekly=unused,
+                third_party_session=quota.QuotaWindow(0, 100, None, 18_000),
+            ),
         )
         self.assertEqual(self.calls.read_text(encoding="ascii"), "usage\n" * 2)

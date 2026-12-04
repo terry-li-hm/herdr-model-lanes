@@ -286,6 +286,99 @@ class UsageCommandTests(HermeticUsageTests):
         self.assertFalse(providers["antigravity_claude"]["stale"])
         self.assertIsNone(providers["antigravity_claude"]["error"])
 
+    def test_antigravity_plans_both_pools_on_weekly_but_live_json_uses_5h(self) -> None:
+        gemini_session = window(87, 13, 3 * 3_600, 18_000)
+        claude_session = window(93, 7, 2 * 3_600, 18_000)
+        gemini_weekly = window(11, 89, 86_400)
+        claude_weekly = window(22, 78, 36 * 3_600)
+        self.stub_refresh(
+            "antigravity",
+            quota.AntigravityUsage(
+                gemini_session,
+                NOW,
+                claude_session,
+                gemini_weekly=gemini_weekly,
+                gemini_session=gemini_session,
+                third_party_weekly=claude_weekly,
+                third_party_session=claude_session,
+            ),
+        )
+
+        code, planned = self.run_usage(["--plan"])
+        self.assertEqual(code, 0)
+        self.assertIn(
+            "Antigravity Gemini (Ag) 89% · 1d0h · 5h 13%! (3h) [surplus]", planned
+        )
+        self.assertIn(
+            "Antigravity Claude (AgC) 78% · 1d12h · 5h 7%! (2h) [surplus]", planned
+        )
+
+        code, planned_json = self.run_usage(["--plan", "--json"])
+        self.assertEqual(code, 0)
+        code, live_json = self.run_usage(["--json"])
+        self.assertEqual(code, 0)
+        plan = json.loads(planned_json)["providers"]
+        live = json.loads(live_json)["providers"]
+        for name, weekly, session in (
+            ("antigravity", gemini_weekly, gemini_session),
+            ("antigravity_claude", claude_weekly, claude_session),
+        ):
+            self.assertEqual(
+                plan[name],
+                {
+                    "remaining_percent": weekly.remaining_percent,
+                    "resets_at": weekly.resets_at,
+                    "stale": False,
+                    "error": None,
+                    "state": "surplus",
+                    "session_remaining_percent": session.remaining_percent,
+                    "session_resets_at": session.resets_at,
+                },
+            )
+            self.assertEqual(
+                live[name],
+                {
+                    "remaining_percent": session.remaining_percent,
+                    "resets_at": session.resets_at,
+                    "stale": False,
+                    "error": None,
+                },
+            )
+
+    def test_antigravity_plan_session_warning_requires_live_low_nonstale_window(self) -> None:
+        weekly = window(15, 85, 86_400)
+        for session, stale, json_has_session in (
+            (window(90, 10, 0, 18_000), False, False),
+            (window(90, 10, 3_600, 18_000), True, True),
+            (window(80, 20, 3_600, 18_000), False, True),
+            (window(0, 100, None, 18_000), False, True),
+        ):
+            with self.subTest(session=session, stale=stale):
+                self.stub_refresh(
+                    "antigravity",
+                    quota.AntigravityUsage(
+                        weekly, NOW, gemini_weekly=weekly, gemini_session=session
+                    ),
+                    stale=stale,
+                )
+                code, planned = self.run_usage(["--plan"])
+                self.assertEqual(code, 0)
+                gemini_line = next(
+                    line for line in planned.splitlines() if line.startswith("Antigravity Gemini")
+                )
+                self.assertNotIn(" · 5h ", gemini_line)
+                code, encoded = self.run_usage(["--plan", "--json"])
+                self.assertEqual(code, 0)
+                provider = json.loads(encoded)["providers"]["antigravity"]
+                if json_has_session:
+                    self.assertEqual(
+                        provider["session_remaining_percent"], session.remaining_percent
+                    )
+                    self.assertEqual(provider["session_resets_at"], session.resets_at)
+                else:
+                    self.assertNotIn("session_remaining_percent", provider)
+                    self.assertNotIn("session_resets_at", provider)
+
     def test_antigravity_claude_omitted_without_third_party(self) -> None:
         for argv in ([], ["--plan"], ["--json"]):
             with self.subTest(argv=argv):

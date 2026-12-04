@@ -141,11 +141,9 @@ def _tightest_window(candidates: list[tuple[float, int, str]]) -> dict:
 
 
 def parse_quota_summary(payload: dict) -> dict:
-    """Normalize RetrieveUserQuotaSummary to the tightest windows.
+    """Normalize each reported pool to its tightest, weekly and 5h windows.
 
-    The Gemini window stays required; a third-party (Claude/GPT) group,
-    when the summary reports one, contributes an optional
-    ``"third_party"`` window chosen by the same tightest-bucket rule.
+    Gemini stays required; third-party windows are included when available.
     """
     if not isinstance(payload, dict):
         raise AntigravityUsageError("quota summary is not an object")
@@ -190,9 +188,21 @@ def parse_quota_summary(payload: dict) -> dict:
     if not gemini_candidates:
         raise AntigravityUsageError("quota summary has no Gemini remaining fraction")
 
-    windows = {"gemini": _tightest_window(gemini_candidates)}
-    if third_party_candidates:
-        windows["third_party"] = _tightest_window(third_party_candidates)
+    windows = {}
+    for pool, candidates in (
+        ("gemini", gemini_candidates),
+        ("third_party", third_party_candidates),
+    ):
+        if not candidates:
+            continue
+        windows[pool] = _tightest_window(candidates)
+        for suffix, seconds in (
+            ("weekly", WEEKLY_WINDOW_SECONDS),
+            ("session", FIVE_HOUR_WINDOW_SECONDS),
+        ):
+            matching = [bucket for bucket in candidates if bucket[1] == seconds]
+            if matching:
+                windows[f"{pool}_{suffix}"] = _tightest_window(matching)
     return windows
 
 

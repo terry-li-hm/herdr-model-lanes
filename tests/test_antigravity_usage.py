@@ -68,7 +68,19 @@ class ParseTests(unittest.TestCase):
                     "resets_at": "2026-08-29T10:10:41Z",
                     "window_seconds": helper.WEEKLY_WINDOW_SECONDS,
                 },
+                "gemini_weekly": {
+                    "used_percent": 58,
+                    "remaining_percent": 42,
+                    "resets_at": "2026-08-29T10:10:41Z",
+                    "window_seconds": helper.WEEKLY_WINDOW_SECONDS,
+                },
                 "third_party": {
+                    "used_percent": 0,
+                    "remaining_percent": 100,
+                    "resets_at": "2026-08-29T10:10:41Z",
+                    "window_seconds": helper.WEEKLY_WINDOW_SECONDS,
+                },
+                "third_party_weekly": {
                     "used_percent": 0,
                     "remaining_percent": 100,
                     "resets_at": "2026-08-29T10:10:41Z",
@@ -135,6 +147,38 @@ class ParseTests(unittest.TestCase):
             window["third_party"]["window_seconds"], helper.FIVE_HOUR_WINDOW_SECONDS
         )
         self.assertEqual(window["third_party"]["resets_at"], "2026-08-22T14:10:41Z")
+
+    def test_keeps_the_tightest_bucket_per_pool_and_duration(self) -> None:
+        weekly_reset = "2026-08-29T10:10:41Z"
+        session_reset = "2026-08-22T14:10:41Z"
+        expected = {}
+        groups = []
+        for name, pool, weekly, session in (
+            ("Gemini Models", "gemini", 85, 70),
+            ("Claude and GPT models", "third_party", 54, 63),
+        ):
+            buckets = []
+            for suffix, label, remaining, reset, seconds in (
+                ("weekly", "weekly", weekly, weekly_reset, helper.WEEKLY_WINDOW_SECONDS),
+                ("session", "5h", session, session_reset, helper.FIVE_HOUR_WINDOW_SECONDS),
+            ):
+                buckets.extend(
+                    {"window": label, "remainingFraction": fraction, "resetTime": reset}
+                    for fraction in (0.98, remaining / 100)
+                )
+                expected[f"{pool}_{suffix}"] = {
+                    "used_percent": 100 - remaining,
+                    "remaining_percent": remaining,
+                    "resets_at": reset,
+                    "window_seconds": seconds,
+                }
+            groups.append({"displayName": name, "buckets": buckets})
+        expected["gemini"] = expected["gemini_session"]
+        expected["third_party"] = expected["third_party_weekly"]
+
+        self.assertEqual(
+            helper.parse_quota_summary({"response": {"groups": groups}}), expected
+        )
 
     def test_third_party_group_detection(self) -> None:
         for name in (
@@ -399,11 +443,35 @@ class MainTests(unittest.TestCase):
             "resets_at": "2026-12-04T03:02:20Z",
             "window_seconds": 18_000,
         },
+        "gemini_weekly": {
+            "used_percent": 2,
+            "remaining_percent": 98,
+            "resets_at": "2026-12-10T08:06:45Z",
+            "window_seconds": 604_800,
+        },
+        "gemini_session": {
+            "used_percent": 2,
+            "remaining_percent": 98,
+            "resets_at": "2026-12-04T03:02:20Z",
+            "window_seconds": 18_000,
+        },
         "third_party": {
             "used_percent": 0,
             "remaining_percent": 100,
             "resets_at": None,
             "window_seconds": 604_800,
+        },
+        "third_party_weekly": {
+            "used_percent": 0,
+            "remaining_percent": 100,
+            "resets_at": None,
+            "window_seconds": 604_800,
+        },
+        "third_party_session": {
+            "used_percent": 0,
+            "remaining_percent": 100,
+            "resets_at": None,
+            "window_seconds": 18_000,
         },
     }
 

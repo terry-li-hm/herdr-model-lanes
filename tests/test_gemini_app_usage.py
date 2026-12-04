@@ -578,7 +578,12 @@ class GeminiAppTests(unittest.TestCase):
             with self.subTest(mode=mode):
                 rc, out, err = self.invoke(mode, command="usage")
                 self.assertEqual((rc, err), (old_rc, old_err))
-                collect.assert_called_with("--refresh" in mode, self.state, epoch)
+                if "--plan" in mode:
+                    collect.assert_called_with(
+                        "--refresh" in mode, self.state, epoch, prefer_weekly=True
+                    )
+                else:
+                    collect.assert_called_with("--refresh" in mode, self.state, epoch)
                 if "--json" in mode:
                     data = json.loads(out)
                     app = data.pop("gemini_app")

@@ -538,7 +538,11 @@ class CollectorMainTests(unittest.TestCase):
         self.assertEqual(mode, 0o600)
         cached = json.loads(self.cache.read_text())
         self.assertEqual(
-            set(cached), {"gemini", "third_party", "fetched_at", "bucket_resets"}
+            set(cached),
+            {
+                "gemini", "gemini_weekly", "gemini_session", "third_party",
+                "third_party_weekly", "fetched_at", "bucket_resets",
+            },
         )
         self.assertEqual(
             set(cached["gemini"]),
@@ -617,7 +621,11 @@ class CollectorMainTests(unittest.TestCase):
         self.assertIn("3p 22%", output)
         cached = json.loads(self.cache.read_text())
         self.assertEqual(
-            set(cached), {"gemini", "third_party", "fetched_at", "bucket_resets"}
+            set(cached),
+            {
+                "gemini", "gemini_weekly", "gemini_session", "third_party",
+                "third_party_weekly", "third_party_session", "fetched_at", "bucket_resets",
+            },
         )
         self.assertEqual(cached["gemini"]["remaining_percent"], 86)
         self.assertEqual(cached["gemini"]["window_seconds"], 604_800)
@@ -638,6 +646,36 @@ class CollectorMainTests(unittest.TestCase):
             },
         )
 
+    def test_persists_tightest_weekly_and_session_windows_per_pool(self) -> None:
+        buckets = {
+            "gemini-weekly": _bucket(0.92, reset_in_secs=514_800),
+            "gemini-alt-weekly": _bucket(0.89, reset_in_secs=510_000),
+            "gemini-5h": _bucket(0.40),
+            "gemini-alt-5h": _bucket(0.34, reset_in_secs=16_000),
+            "3p-weekly": _bucket(0.65, reset_in_secs=514_800),
+            "claude-weekly": _bucket(0.54, reset_in_secs=510_000),
+            "3p-5h": _bucket(0.60, reset_in_secs=16_000),
+            "claude-5h": _bucket(0.78),
+        }
+
+        rc, _, _ = self._run(json.dumps(_payload(buckets)).encode())
+
+        self.assertEqual(rc, 0)
+        cached = json.loads(self.cache.read_text())
+        fetched_at = cached["fetched_at"]
+        for key, remaining, delta, seconds in (
+            ("gemini_weekly", 89, 510_000, 604_800),
+            ("gemini_session", 34, 16_000, 18_000),
+            ("third_party_weekly", 54, 510_000, 604_800),
+            ("third_party_session", 60, 16_000, 18_000),
+        ):
+            self.assertEqual(
+                cached[key],
+                _cached_window(100 - remaining, remaining, fetched_at + delta, seconds),
+            )
+        self.assertEqual(cached["gemini"], cached["gemini_session"])
+        self.assertEqual(cached["third_party"], cached["third_party_weekly"])
+
     def test_persists_third_party_only_when_no_gemini_bucket_is_reported(self) -> None:
         quota = {"3p-weekly": _bucket(0.78, reset_in_secs=514_800)}
 
@@ -645,7 +683,9 @@ class CollectorMainTests(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         cached = json.loads(self.cache.read_text())
-        self.assertEqual(set(cached), {"third_party", "fetched_at", "bucket_resets"})
+        self.assertEqual(
+            set(cached), {"third_party", "third_party_weekly", "fetched_at", "bucket_resets"}
+        )
         self.assertEqual(cached["third_party"]["remaining_percent"], 78)
         self.assertEqual(cached["third_party"]["window_seconds"], 604_800)
         self.assertEqual(
@@ -980,7 +1020,10 @@ class StaleResetRollbackTests(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         cached = json.loads(self.cache.read_text())
-        self.assertEqual(set(cached), {"gemini", "fetched_at", "bucket_resets"})
+        self.assertEqual(
+            set(cached),
+            {"gemini", "gemini_weekly", "gemini_session", "fetched_at", "bucket_resets"},
+        )
         self.assertEqual(cached["gemini"]["remaining_percent"], 95)
         self.assertEqual(cached["gemini"]["window_seconds"], 18_000)
         self.assertGreaterEqual(cached["gemini"]["resets_at"], five_reset)
@@ -1105,8 +1148,78 @@ class StaleResetRollbackTests(unittest.TestCase):
 
                 self.assertEqual(rc, 0)
                 cached = json.loads(self.cache.read_text())
-                self.assertEqual(set(cached), {"gemini", "fetched_at", "bucket_resets"})
+                self.assertEqual(
+                    set(cached), {"gemini", "gemini_weekly", "fetched_at", "bucket_resets"}
+                )
                 self.assertEqual(cached["gemini"]["remaining_percent"], 39)
+
+    def test_preserves_weekly_and_session_for_omitted_or_regressed_pool(self) -> None:
+        now = int(time.time())
+        weekly = _cached_window(30, 70, now + 6 * 86_400, 604_800)
+        for pool, prefix, other_prefix in (
+            ("gemini", "gemini", "3p"), ("third_party", "3p", "gemini")
+        ):
+            for regressed in (False, True):
+                with self.subTest(pool=pool, regressed=regressed):
+                    session = (
+                        _cached_window(90, 10, now + 17_640, 18_000)
+                        if regressed
+                        else {**_cached_window(0, 100, now, 18_000), "resets_at": None}
+                    )
+                    tightest = session if regressed else weekly
+                    self._seed(
+                        {
+                            "fetched_at": now,
+                            pool: tightest,
+                            f"{pool}_weekly": {**weekly, "extra": "discard"},
+                            f"{pool}_session": {**session, "extra": "discard"},
+                        }
+                    )
+                    buckets = {
+                        f"{other_prefix}-weekly": _bucket(0.55, reset_in_secs=604_800)
+                    }
+                    if regressed:
+                        # The non-tightest weekly window still guards this pool.
+                        buckets[f"{prefix}-weekly"] = _bucket(
+                            0.38, reset_in_secs=5 * 86_400
+                        )
+
+                    rc, _, _ = self._run(json.dumps(_payload(buckets)).encode())
+
+                    self.assertEqual(rc, 0)
+                    cached = json.loads(self.cache.read_text())
+                    self.assertEqual(cached[pool], tightest)
+                    self.assertEqual(cached[f"{pool}_weekly"], weekly)
+                    self.assertEqual(cached[f"{pool}_session"], session)
+                    other_pool = "third_party" if pool == "gemini" else "gemini"
+                    self.assertEqual(
+                        cached[f"{other_pool}_weekly"]["remaining_percent"], 55
+                    )
+                    self.assertNotIn(f"{other_pool}_session", cached)
+
+    def test_forward_weekly_only_reset_drops_old_session_windows(self) -> None:
+        before = {
+            "gemini-weekly": _bucket(0.67, reset_in_secs=2 * 86_400),
+            "gemini-5h": _bucket(0.14),
+            "3p-weekly": _bucket(0.56, reset_in_secs=2 * 86_400),
+            "3p-5h": _bucket(0.12),
+        }
+        after = {
+            "gemini-weekly": _bucket(0.99, reset_in_secs=604_800),
+            "3p-weekly": _bucket(0.98, reset_in_secs=604_800),
+        }
+        self.assertEqual(self._run(json.dumps(_payload(before)).encode())[0], 0)
+        cached = json.loads(self.cache.read_text())
+        self.assertEqual(cached["gemini_session"]["remaining_percent"], 14)
+        self.assertEqual(cached["third_party_session"]["remaining_percent"], 12)
+
+        self.assertEqual(self._run(json.dumps(_payload(after)).encode())[0], 0)
+
+        cached = json.loads(self.cache.read_text())
+        for pool, remaining in (("gemini", 99), ("third_party", 98)):
+            self.assertNotIn(f"{pool}_session", cached)
+            self.assertEqual(cached[pool], cached[f"{pool}_weekly"])
+            self.assertEqual(cached[pool]["remaining_percent"], remaining)
 
     def test_gemini_only_payload_preserves_cached_third_party(self) -> None:
         now = int(time.time())

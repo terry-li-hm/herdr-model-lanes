@@ -146,6 +146,14 @@ CLAUDE_PACE_SCOPE = "Fable"
 GROK_CACHE_FILENAME = "grok-quota.json"
 GLM_CACHE_FILENAME = "glm-quota.json"
 ANTIGRAVITY_CACHE_FILENAME = "antigravity-quota.json"
+ANTIGRAVITY_WINDOW_KEYS = (
+    "gemini",
+    "third_party",
+    "gemini_weekly",
+    "gemini_session",
+    "third_party_weekly",
+    "third_party_session",
+)
 KIMI_CACHE_FILENAME = "kimi-quota.json"
 CURSOR_CACHE_FILENAME = "cursor-quota.json"
 CLASSES_FILENAME = "classes.toml"
@@ -299,6 +307,10 @@ class AntigravityUsage:
     gemini: QuotaWindow | None
     fetched_at: int
     third_party: QuotaWindow | None = None
+    gemini_weekly: QuotaWindow | None = None
+    gemini_session: QuotaWindow | None = None
+    third_party_weekly: QuotaWindow | None = None
+    third_party_session: QuotaWindow | None = None
 
 
 @dataclass(frozen=True)
@@ -342,6 +354,7 @@ class UsageRow:
     stale: bool
     error: str | None
     reset_credits: tuple[CodexResetCredit, ...] = ()
+    session_window: QuotaWindow | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -601,19 +614,16 @@ def parse_antigravity_usage(payload: dict, fetched_at: int) -> AntigravityUsage:
     """Parse the normalized, credential-free quota from the helper."""
     if not isinstance(payload, dict):
         raise QuotaError("Antigravity helper payload is not an object")
-    gemini = _parse_antigravity_window(payload.get("gemini"), "Antigravity gemini")
-    third_party = _parse_antigravity_window(
-        payload.get("third_party"), "Antigravity third_party"
-    )
-    if gemini is None and third_party is None:
+    windows = {
+        key: _parse_antigravity_window(payload.get(key), f"Antigravity {key}")
+        for key in ANTIGRAVITY_WINDOW_KEYS
+    }
+    if windows["gemini"] is None and windows["third_party"] is None:
         raise QuotaError("Antigravity gemini window missing")
-    if gemini is not None and not _antigravity_reset_is_valid(gemini):
-        raise QuotaError("Antigravity helper gemini window has no reset timestamp")
-    if third_party is not None and not _antigravity_reset_is_valid(third_party):
-        raise QuotaError("Antigravity helper third_party window has no reset timestamp")
-    return AntigravityUsage(
-        gemini=gemini, fetched_at=fetched_at, third_party=third_party
-    )
+    for key, window in windows.items():
+        if window is not None and not _antigravity_reset_is_valid(window):
+            raise QuotaError(f"Antigravity helper {key} window has no reset timestamp")
+    return AntigravityUsage(fetched_at=fetched_at, **windows)
 
 
 def parse_kimi_usage(payload: dict, fetched_at: int) -> KimiUsage:
@@ -1238,10 +1248,10 @@ def _antigravity_window_to_dict(window: QuotaWindow) -> dict:
 
 def save_antigravity_cache(path: Path, usage: AntigravityUsage) -> None:
     payload: dict[str, object] = {}
-    if usage.gemini is not None:
-        payload["gemini"] = _antigravity_window_to_dict(usage.gemini)
-    if usage.third_party is not None:
-        payload["third_party"] = _antigravity_window_to_dict(usage.third_party)
+    for key in ANTIGRAVITY_WINDOW_KEYS:
+        window = getattr(usage, key)
+        if window is not None:
+            payload[key] = _antigravity_window_to_dict(window)
     payload["fetched_at"] = usage.fetched_at
     _save_json(path, payload)
 
@@ -1271,11 +1281,13 @@ def load_antigravity_cache(path: Path) -> AntigravityUsage | None:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict) or raw.get("source") is not None:
             return None
-        gemini = _load_antigravity_window(raw.get("gemini"))
-        third_party = _load_antigravity_window(raw.get("third_party"))
-        if gemini is None and third_party is None:
+        windows = {
+            key: _load_antigravity_window(raw.get(key))
+            for key in ANTIGRAVITY_WINDOW_KEYS
+        }
+        if windows["gemini"] is None and windows["third_party"] is None:
             return None
-        return AntigravityUsage(gemini, int(raw["fetched_at"]), third_party)
+        return AntigravityUsage(fetched_at=int(raw["fetched_at"]), **windows)
     except (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         return None
 
@@ -2672,7 +2684,12 @@ def _grok_login_exists() -> bool:
 
 
 def collect_usage(
-    force: bool, state_dir: Path, now: int, *, providers: set[str] | None = None
+    force: bool,
+    state_dir: Path,
+    now: int,
+    *,
+    providers: set[str] | None = None,
+    prefer_weekly: bool = False,
 ) -> list[UsageRow]:
     """Read the selected configured providers through their existing cached readers."""
     specs = (
@@ -2718,7 +2735,9 @@ def collect_usage(
             lambda: _provider_usage_module("antigravity_usage").probe_available(),
             _refresh_antigravity,
             ANTIGRAVITY_CACHE_FILENAME,
-            lambda usage: usage.gemini,
+            lambda usage: (
+                (usage.gemini_weekly or usage.gemini) if prefer_weekly else usage.gemini
+            ),
             None,
         ),
         (
@@ -2767,11 +2786,20 @@ def collect_usage(
                         if name == "codex" and usage is not None
                         else ()
                     ),
+                    session_window=(
+                        usage.gemini_session
+                        if prefer_weekly and name == "antigravity" and usage is not None
+                        else None
+                    ),
                 )
             )
         if include_third_party:
             # Share the reading; report n/a for a missing pool only if requested.
             third_party = usage.third_party if usage is not None else None
+            session = None
+            if prefer_weekly and usage is not None:
+                third_party = usage.third_party_weekly or third_party
+                session = usage.third_party_session
             if third_party is not None or providers is not None:
                 rows.append(
                     UsageRow(
@@ -2780,6 +2808,7 @@ def collect_usage(
                         third_party,
                         stale,
                         error,
+                        session_window=session,
                     )
                 )
     return rows
@@ -3176,6 +3205,13 @@ def _usage_recommendation(rows: list[UsageRow], now: int) -> str:
     return "quota state unavailable; do not make a quota-driven decision"
 
 
+def _live_usage_session(row: UsageRow, now: int) -> QuotaWindow | None:
+    session = row.session_window
+    if session is not None and (session.resets_at is None or session.resets_at > now):
+        return session
+    return None
+
+
 def usage_command(argv: list[str], now: int | None = None) -> int:
     """Print provider quota rows, optionally scoped to selected providers."""
     return _run_usage(_usage_parser().parse_args(argv), now=now)
@@ -3192,13 +3228,25 @@ def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
         return 1
     app_report = None
     if args.providers is None:
-        rows = collect_usage(args.refresh, state_dir, now)
+        if args.plan:
+            rows = collect_usage(args.refresh, state_dir, now, prefer_weekly=args.plan)
+        else:
+            rows = collect_usage(args.refresh, state_dir, now)
         app_usage = _provider_usage_module("gemini_app_usage")
         app_report = app_usage.usage_report(state_dir, app_now, plan=args.plan)
     else:
-        rows = collect_usage(
-            args.refresh, state_dir, now, providers=set(args.providers)
-        )
+        if args.plan:
+            rows = collect_usage(
+                args.refresh,
+                state_dir,
+                now,
+                providers=set(args.providers),
+                prefer_weekly=True,
+            )
+        else:
+            rows = collect_usage(
+                args.refresh, state_dir, now, providers=set(args.providers)
+            )
     codex_credits = next(
         (
             _active_reset_credits(row.reset_credits, now)
@@ -3229,6 +3277,10 @@ def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
             }
             if args.plan:
                 provider["state"] = usage_plan_state(row, now)
+                session = _live_usage_session(row, now)
+                if session is not None:
+                    provider["session_remaining_percent"] = session.remaining_percent
+                    provider["session_resets_at"] = session.resets_at
             if row.name == "codex":
                 provider["available_reset_credits"] = len(codex_credits)
                 provider["next_reset_credit_expires_at"] = (
@@ -3269,6 +3321,15 @@ def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
                 countdown = _countdown(codex_credits[0].expires_at, now)
                 line += f" · {count} banked {noun} (next {countdown})"
             if state is not None:
+                session = _live_usage_session(row, now)
+                if (
+                    session is not None
+                    and not row.stale
+                    and session.remaining_percent < 20
+                ):
+                    line += f" · 5h {session.remaining_percent}%!"
+                    if session.resets_at is not None:
+                        line += f" ({_countdown(session.resets_at, now)})"
                 line += f" [{state}]"
                 if row.error:
                     line += f" ({row.error})"

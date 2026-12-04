@@ -94,6 +94,11 @@ POOL_RESET_KEYS = {
     "gemini": (GEMINI_WEEKLY_ID, GEMINI_FIVE_HOUR_ID),
     "third_party": (THIRD_PARTY_WEEKLY_ID, THIRD_PARTY_FIVE_HOUR_ID),
 }
+POOL_WINDOW_LENGTHS = {
+    "": None,  # The tightest bucket regardless of duration.
+    "_weekly": WEEKLY_WINDOW_SECONDS,
+    "_session": FIVE_HOUR_WINDOW_SECONDS,
+}
 MAX_INPUT_BYTES = 1 << 20
 DOWNSTREAM_TIMEOUT_SECS = 1
 MAX_RESET_AHEAD_SECS = 365 * 24 * 60 * 60
@@ -274,45 +279,31 @@ def parse_quota_document(document: object, now: int) -> dict[str, dict]:
     return windows
 
 
-def tightest_gemini_window(windows: dict[str, dict]) -> dict | None:
-    """Pick the tightest Gemini bucket, matching the usage helper.
-
-    Candidates are ``gemini-5h``, ``gemini-weekly`` and any bucket whose
-    lowercase id starts with ``gemini``; the smallest remaining fraction
-    wins, with the longer window breaking a tie.
-    """
-    candidates = [
+def _tightest_pool_window(
+    windows: dict[str, dict], pool: str, seconds: int | None = None
+) -> dict | None:
+    """Pick the smallest remaining fraction, with the longer window winning ties."""
+    candidates = (
         window
         for bucket_id, window in windows.items()
-        if _pool_for_bucket(bucket_id) == "gemini"
-    ]
-    if not candidates:
-        return None
+        if _pool_for_bucket(bucket_id) == pool
+        and (seconds is None or window["window_seconds"] == seconds)
+    )
     return min(
         candidates,
         key=lambda window: (window["remaining_fraction"], -window["window_seconds"]),
+        default=None,
     )
+
+
+def tightest_gemini_window(windows: dict[str, dict]) -> dict | None:
+    """Pick the tightest Gemini bucket, matching the usage helper."""
+    return _tightest_pool_window(windows, "gemini")
 
 
 def tightest_third_party_window(windows: dict[str, dict]) -> dict | None:
-    """Pick the tightest third-party (Claude/GPT) bucket, when present.
-
-    Candidates are ``3p-5h``, ``3p-weekly`` and any bucket whose lowercase
-    id starts with ``3p`` or ``claude``; the smallest remaining fraction
-    wins, with the longer window breaking a tie. Returns ``None`` when the
-    CLI reports no third-party pool.
-    """
-    candidates = [
-        window
-        for bucket_id, window in windows.items()
-        if _pool_for_bucket(bucket_id) == "third_party"
-    ]
-    if not candidates:
-        return None
-    return min(
-        candidates,
-        key=lambda window: (window["remaining_fraction"], -window["window_seconds"]),
-    )
+    """Pick the tightest third-party (Claude/GPT) bucket, when present."""
+    return _tightest_pool_window(windows, "third_party")
 
 
 def save_cache(
@@ -322,32 +313,36 @@ def save_cache(
     third_party: dict | None = None,
     *,
     bucket_resets: dict[str, int] | None = None,
+    gemini_weekly: dict | None = None,
+    gemini_session: dict | None = None,
+    third_party_weekly: dict | None = None,
+    third_party_session: dict | None = None,
 ) -> None:
     """Atomically persist the normalized windows with mode 0600.
 
     The Gemini window keeps the exact ``"gemini"`` schema it always had,
     and a third-party window, when known, is stored beside it under
-    ``"third_party"`` with the same four keys. Callers that pass only a
-    Gemini window keep writing the legacy two-key payload. A non-empty
-    ``bucket_resets`` map of bucket ids to reset epochs is stored
-    additively at top level so a later run can tell a pre-reset rollback
-    from a fresh reading; readers that do not know the key ignore it.
+    ``"third_party"`` with the same four keys as the optional weekly and
+    session windows. Callers that pass only a Gemini window keep writing
+    the legacy two-key payload. A non-empty ``bucket_resets`` map is
+    stored alongside the windows to guard against pre-reset rollbacks.
     """
     payload: dict[str, dict | int] = {}
-    if window is not None:
-        payload["gemini"] = {
-            "used_percent": window["used_percent"],
-            "remaining_percent": window["remaining_percent"],
-            "resets_at": window["resets_at"],
-            "window_seconds": window["window_seconds"],
-        }
-    if third_party is not None:
-        payload["third_party"] = {
-            "used_percent": third_party["used_percent"],
-            "remaining_percent": third_party["remaining_percent"],
-            "resets_at": third_party["resets_at"],
-            "window_seconds": third_party["window_seconds"],
-        }
+    for key, entry in (
+        ("gemini", window),
+        ("third_party", third_party),
+        ("gemini_weekly", gemini_weekly),
+        ("gemini_session", gemini_session),
+        ("third_party_weekly", third_party_weekly),
+        ("third_party_session", third_party_session),
+    ):
+        if entry is not None:
+            payload[key] = {
+                "used_percent": entry["used_percent"],
+                "remaining_percent": entry["remaining_percent"],
+                "resets_at": entry["resets_at"],
+                "window_seconds": entry["window_seconds"],
+            }
     payload["fetched_at"] = fetched_at
     if isinstance(bucket_resets, dict) and bucket_resets:
         resets = {
@@ -443,9 +438,8 @@ def _reset_epochs_from_cache(existing: dict) -> dict[str, int]:
     """Reset epochs held by the existing cache, keyed by canonical bucket id.
 
     Epochs come from ``bucket_resets`` when present, and from the stored
-    Gemini/third-party windows — their ``window_seconds`` and
-    ``resets_at`` — so a legacy cache file without the metadata still
-    guards. ``bucket_resets`` wins when both describe a window.
+    windows so caches without metadata still guard. ``bucket_resets`` wins
+    when both describe a window.
     """
     epochs: dict[str, int] = {}
     resets = existing.get("bucket_resets")
@@ -462,15 +456,16 @@ def _reset_epochs_from_cache(existing: dict) -> dict[str, int]:
             if key not in epochs or epoch > epochs[key]:
                 epochs[key] = epoch
     for pool in POOL_RESET_KEYS:
-        entry = existing.get(pool)
-        if not isinstance(entry, dict):
-            continue
-        epoch = entry.get("resets_at")
-        if not _is_finite_number(epoch):
-            continue
-        key = _reset_bucket_for(pool, entry.get("window_seconds"))
-        if key is not None and key not in epochs:
-            epochs[key] = epoch
+        for suffix in POOL_WINDOW_LENGTHS:
+            entry = existing.get(f"{pool}{suffix}")
+            if not isinstance(entry, dict):
+                continue
+            epoch = entry.get("resets_at")
+            if not _is_finite_number(epoch):
+                continue
+            key = _reset_bucket_for(pool, entry.get("window_seconds"))
+            if key is not None and key not in epochs:
+                epochs[key] = epoch
     return epochs
 
 
@@ -510,42 +505,43 @@ def _cache_pool_entry(entry: object) -> dict | None:
     """
     if not isinstance(entry, dict):
         return None
-    window: dict[str, int | float] = {}
-    for key in ("used_percent", "remaining_percent", "resets_at", "window_seconds"):
+    window: dict[str, int | float | None] = {}
+    for key in ("used_percent", "remaining_percent", "window_seconds"):
         value = entry.get(key)
         if not _is_finite_number(value):
             return None
         window[key] = value
+    reset = entry.get("resets_at")
+    if not _is_finite_number(reset) and not (
+        "resets_at" in entry
+        and reset is None
+        and (window["used_percent"], window["remaining_percent"]) == (0, 100)
+    ):
+        return None
+    window["resets_at"] = reset
     return window
 
 
 def _guarded_cache_update(
     existing: dict | None,
     now: int,
-    gemini: dict | None,
-    third_party: dict | None,
+    incoming_windows: dict[str, dict | None],
     incoming_resets: dict[str, int],
-) -> tuple[dict | None, dict | None, dict[str, int]] | None:
+) -> tuple[dict[str, dict | None], dict[str, int]] | None:
     """The windows and reset epochs main() may persist, or None to skip.
 
     With no fresh cache to defend — the file missing, unreadable, or
     older than ``STALE_GUARD_MAX_AGE_SECS`` — the incoming reading is
     persisted unchanged. Otherwise each pool is judged independently
-    against the cached reset epochs: a regressed pool keeps the cached
-    window and epochs, a pool the payload omits keeps whatever the cache
-    holds, and a healthy pool is written with its epochs merged over the
-    cached ones. None is returned only when every pool the payload
-    reports regressed, leaving the cache — ``fetched_at`` included —
-    untouched.
+    against the cached reset epochs: a regressed or omitted pool keeps its
+    cached windows and epochs. A healthy pool replaces all of its windows
+    and merges its epochs over the cached ones. None is returned only
+    when every reported pool regressed, leaving the cache untouched.
     """
     if existing is None or not _cache_is_fresh(existing, now):
-        return gemini, third_party, dict(incoming_resets)
+        return incoming_windows, incoming_resets
     existing_resets = _reset_epochs_from_cache(existing)
-    incoming_windows = {"gemini": gemini, "third_party": third_party}
-    planned_windows = {
-        "gemini": _cache_pool_entry(existing.get("gemini")),
-        "third_party": _cache_pool_entry(existing.get("third_party")),
-    }
+    planned_windows = {}
     planned_resets = {
         pool: {
             key: epoch
@@ -560,21 +556,27 @@ def _guarded_cache_update(
         pool_resets = {
             key: epoch for key, epoch in incoming_resets.items() if key in keys
         }
-        if not pool_resets:
-            continue  # The payload omits this pool: keep the cached one.
-        reported.add(pool)
-        if _pool_is_regressed(pool, pool_resets, existing_resets):
-            regressed.add(pool)
-            continue
-        planned_windows[pool] = incoming_windows[pool]
-        planned_resets[pool].update(pool_resets)
+        if pool_resets:
+            reported.add(pool)
+            if _pool_is_regressed(pool, pool_resets, existing_resets):
+                regressed.add(pool)
+        healthy = pool in reported and pool not in regressed
+        for suffix in POOL_WINDOW_LENGTHS:
+            key = f"{pool}{suffix}"
+            planned_windows[key] = (
+                incoming_windows[key]
+                if healthy
+                else _cache_pool_entry(existing.get(key))
+            )
+        if healthy:
+            planned_resets[pool].update(pool_resets)
     if regressed and regressed == reported:
         # Every pool this payload reports still holds pre-reset windows.
         return None
     merged: dict[str, int] = {}
     for epochs in planned_resets.values():
         merged.update(epochs)
-    return planned_windows["gemini"], planned_windows["third_party"], merged
+    return planned_windows, merged
 
 
 def session_is_current(document: object, now: int) -> bool:
@@ -1032,28 +1034,32 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, UnicodeDecodeError) as exc:
             raise StatuslineError("status-line input is not valid JSON") from exc
         windows = parse_quota_document(document, now)
-        gemini = tightest_gemini_window(windows)
-        third_party = tightest_third_party_window(windows)
-        if (gemini is not None or third_party is not None) and session_is_current(
-            document, now
-        ):
+        incoming_windows = {
+            f"{pool}{suffix}": _tightest_pool_window(windows, pool, seconds)
+            for pool in POOL_RESET_KEYS
+            for suffix, seconds in POOL_WINDOW_LENGTHS.items()
+        }
+        if any(incoming_windows.values()) and session_is_current(document, now):
             try:
                 cache_path = statusline_cache_path()
                 update = _guarded_cache_update(
                     _read_existing_cache(cache_path),
                     now,
-                    gemini,
-                    third_party,
+                    incoming_windows,
                     _reset_epochs_from_windows(windows),
                 )
                 if update is not None:
-                    window, third, resets = update
+                    planned, resets = update
                     save_cache(
                         cache_path,
                         now,
-                        window,
-                        third_party=third,
+                        planned["gemini"],
+                        third_party=planned["third_party"],
                         bucket_resets=resets,
+                        gemini_weekly=planned["gemini_weekly"],
+                        gemini_session=planned["gemini_session"],
+                        third_party_weekly=planned["third_party_weekly"],
+                        third_party_session=planned["third_party_session"],
                     )
             except OSError:
                 # A cache write failure must never suppress an existing

@@ -46,7 +46,7 @@ def _validated_reset(value: object, fraction: float) -> str | None:
 
 
 def parse_usage(payload: object) -> dict[str, dict[str, int | str | None]]:
-    """Validate the native usage envelope, then normalize each reported pool."""
+    """Normalize each reported pool to its tightest, weekly and 5h windows."""
     if not isinstance(payload, dict) or payload.get("status") != "SUCCESS":
         raise NativeCliError(_INVALID_USAGE)
     command = payload.get("command")
@@ -69,8 +69,7 @@ def parse_usage(payload: object) -> dict[str, dict[str, int | str | None]]:
         seen_pools.add(pool)
         if not buckets:
             continue
-        candidates = []
-        seen_windows = set()
+        candidates = {}
         for bucket in buckets:
             if not isinstance(bucket, dict):
                 raise NativeCliError(_INVALID_USAGE)
@@ -79,29 +78,28 @@ def parse_usage(payload: object) -> dict[str, dict[str, int | str | None]]:
             if (
                 not isinstance(window, str)
                 or window not in _WINDOW_SECONDS
-                or window in seen_windows
+                or window in candidates
                 or bucket.get("id") != f"{prefix}-{window}"
                 or not isinstance(fraction, (int, float))
                 or isinstance(fraction, bool)
                 or not 0 <= fraction <= 1
             ):
                 raise NativeCliError(_INVALID_USAGE)
-            seen_windows.add(window)
-            candidates.append(
-                (
-                    fraction,
-                    _WINDOW_SECONDS[window],
-                    _validated_reset(bucket.get("reset_time"), fraction),
-                )
-            )
-        fraction, seconds, reset = min(candidates, key=lambda item: (item[0], -item[1]))
-        remaining = round(100 * fraction)
-        windows[pool] = {
-            "used_percent": 100 - remaining,
-            "remaining_percent": remaining,
-            "resets_at": reset,
-            "window_seconds": seconds,
-        }
+            seconds = _WINDOW_SECONDS[window]
+            reset = _validated_reset(bucket.get("reset_time"), fraction)
+            remaining = round(100 * fraction)
+            normalized = {
+                "used_percent": 100 - remaining,
+                "remaining_percent": remaining,
+                "resets_at": reset,
+                "window_seconds": seconds,
+            }
+            candidates[window] = (fraction, seconds, normalized)
+        _, _, tightest = min(candidates.values(), key=lambda item: (item[0], -item[1]))
+        windows[pool] = tightest.copy()
+        for window, (_, _, normalized) in candidates.items():
+            suffix = "weekly" if window == "weekly" else "session"
+            windows[f"{pool}_{suffix}"] = normalized
     if not windows:
         raise NativeCliError(_INVALID_USAGE)
     return windows

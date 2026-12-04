@@ -564,6 +564,65 @@ class AntigravityTests(unittest.TestCase):
         self.assertEqual(core, "")
         self.assertEqual(other, "")
 
+    def test_antigravity_additive_windows_round_trip_and_legacy_read(self) -> None:
+        session = quota.QuotaWindow(89, 11, NOW, 18_000)
+        weekly = quota.QuotaWindow(10, 90, NOW, WEEK)
+        claude_weekly = quota.QuotaWindow(22, 78, NOW, WEEK)
+        unused_session = quota.QuotaWindow(0, 100, None, 18_000)
+        base = {"gemini": session, "third_party": claude_weekly}
+        extra = {
+            "gemini_weekly": weekly,
+            "gemini_session": session,
+            "third_party_weekly": claude_weekly,
+            "third_party_session": unused_session,
+        }
+        payload = {
+            key: {
+                "used_percent": value.used_percent,
+                "remaining_percent": value.remaining_percent,
+                "resets_at": None if value.resets_at is None else "2023-11-14T22:13:20Z",
+                "window_seconds": value.window_seconds,
+            }
+            for key, value in {**base, **extra}.items()
+        }
+
+        usage = quota.parse_antigravity_usage(payload, fetched_at=NOW)
+
+        self.assertEqual(usage, quota.AntigravityUsage(fetched_at=NOW, **base, **extra))
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / quota.ANTIGRAVITY_CACHE_FILENAME
+            quota.save_antigravity_cache(path, usage)
+            raw = json.loads(path.read_text())
+            self.assertEqual(set(raw), {"fetched_at", *base, *extra})
+            self.assertEqual(quota.load_antigravity_cache(path), usage)
+
+            for key in extra:
+                del raw[key]
+            path.write_text(json.dumps(raw))
+            self.assertEqual(
+                quota.load_antigravity_cache(path),
+                quota.AntigravityUsage(fetched_at=NOW, **base),
+            )
+
+    def test_antigravity_rejects_invalid_resets_in_optional_windows(self) -> None:
+        valid = {
+            "used_percent": 1,
+            "remaining_percent": 99,
+            "resets_at": "2023-11-14T22:13:20Z",
+            "window_seconds": WEEK,
+        }
+        for key in (
+            "gemini_weekly", "gemini_session", "third_party_weekly", "third_party_session"
+        ):
+            for reset in (None, "1970-01-01T00:00:00Z", "not a timestamp"):
+                with (
+                    self.subTest(key=key, reset=reset),
+                    self.assertRaisesRegex(quota.QuotaError, key),
+                ):
+                    quota.parse_antigravity_usage(
+                        {"gemini": valid, key: {**valid, "resets_at": reset}}, NOW
+                    )
+
     def test_antigravity_cache_round_trip(self) -> None:
         usage = quota.AntigravityUsage(window(42, WEEK), NOW)
         with tempfile.TemporaryDirectory() as directory:
