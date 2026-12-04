@@ -1070,6 +1070,94 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         self.assertIs(pace["overall_ahead_of_fable"], True)
         self.assertIs(pace["fable_lagging"], True)
 
+    def test_crowded_fable_with_safe_headroom_still_lags(self) -> None:
+        self.seed(overall=82, fable=54, resets_at=NOW + round(WEEK * 0.278))
+        pace = quota.read_claude_main_pace(self.state, NOW)
+
+        self.assertIs(pace.fable_crowded, True)
+        self.assertEqual(pace.fable_effective_remaining, 20.0)
+        self.assertIs(pace.fable_lagging, True)
+        self.assertEqual(
+            quota._claude_main_pace_lines(pace)[1:],
+            [
+                (
+                    "Fable is lagging its weekly pace: work down ready, verifiable, "
+                    "zero-debt Fable jobs while the surplus guardrails hold"
+                ),
+                (
+                    "Main Claude overall (82%) caps safe spendable Fable at 20% "
+                    "above the 5% overall reserve (Fable 46% raw left): "
+                    "keep non-Fable Opus work off main Claude."
+                ),
+            ],
+        )
+        payload = self.pace_json()
+        self.assertEqual(
+            set(payload),
+            {"overall", "fable", "overall_ahead_of_fable", "fable_lagging"},
+        )
+        self.assertIs(payload["fable_lagging"], True)
+
+    def test_fable_stops_lagging_at_or_below_overall_reserve(self) -> None:
+        resets_at = NOW + round(WEEK * 0.278)
+        for overall in (95, 97):
+            with self.subTest(overall=overall):
+                self.seed(overall=overall, fable=54, resets_at=resets_at)
+                pace = quota.read_claude_main_pace(self.state, NOW)
+
+                self.assertIs(pace.fable_crowded, True)
+                self.assertEqual(pace.fable_effective_remaining, 0.0)
+                self.assertIs(pace.fable_lagging, False)
+                self.assertIs(self.pace_json()["fable_lagging"], False)
+                self.assertEqual(
+                    quota._claude_main_pace_lines(pace)[1:],
+                    [
+                        (
+                            f"Main Claude overall ({overall}%) leaves 0% safe spendable "
+                            "Fable above the 5% overall reserve (Fable 46% raw left): "
+                            "keep non-Fable Opus work off main Claude and stop Fable work."
+                        ),
+                    ],
+                )
+
+    def test_fable_still_lags_just_above_overall_reserve(self) -> None:
+        self.seed(overall=94.35, fable=54, resets_at=NOW + round(WEEK * 0.278))
+        pace = quota.read_claude_main_pace(self.state, NOW)
+
+        self.assertIs(pace.fable_crowded, True)
+        self.assertAlmostEqual(pace.fable_effective_remaining, 1.0)
+        self.assertIs(pace.fable_lagging, True)
+
+    def test_fable_crowding_boundary_is_strict(self) -> None:
+        self.seed(overall=49.5, fable=30)
+        pace = quota.read_claude_main_pace(self.state, NOW)
+
+        self.assertIs(pace.fable_crowded, False)
+        self.assertEqual(pace.fable_effective_remaining, 70.0)
+
+        self.seed(overall=49.6, fable=30)
+        pace = quota.read_claude_main_pace(self.state, NOW)
+
+        self.assertIs(pace.fable_crowded, True)
+
+    def test_exhausted_fable_is_not_crowded(self) -> None:
+        self.seed(overall=99, fable=100)
+        pace = quota.read_claude_main_pace(self.state, NOW)
+
+        self.assertIs(pace.fable_crowded, False)
+        self.assertEqual(pace.fable_effective_remaining, 0.0)
+
+    def test_uncomparable_fable_keeps_raw_headroom_and_lagging(self) -> None:
+        self.seed(fable=30)
+        for overall in (None, 97):
+            with self.subTest(overall=overall):
+                self.seed(overall=overall, resets_at=HALF_WEEK_RESET + 1)
+                pace = quota.read_claude_main_pace(self.state, NOW)
+
+                self.assertIs(pace.fable_crowded, None)
+                self.assertEqual(pace.fable_effective_remaining, 70.0)
+                self.assertIs(pace.fable_lagging, True)
+
     def test_elapsed_percent_is_measured_at_observation_not_now(self) -> None:
         # Observed an hour ago with exactly half the week elapsed then. Measuring
         # at ``now`` instead would give 50.0 + 3600 / WEEK * 100 percent.
@@ -1814,9 +1902,9 @@ class ClaudeMainPaceTests(HermeticUsageTests):
     def test_pace_lines_include_fable_lagging_guidance(self) -> None:
         pace = quota.ClaudeMainPace(
             overall=quota.ClaudePaceReading(
-                utilization=60.0,
+                utilization=45.0,
                 elapsed_percent=50.0,
-                pace_points=10.0,
+                pace_points=-5.0,
                 observed_at=NOW,
                 resets_at=HALF_WEEK_RESET,
             ),
@@ -1836,7 +1924,7 @@ class ClaudeMainPaceTests(HermeticUsageTests):
             quota._claude_main_pace_lines(pace),
             [
                 (
-                    "Main Claude weekly pace: overall 60% used, pace +10.0 pts; "
+                    "Main Claude weekly pace: overall 45% used, pace -5.0 pts; "
                     "Fable 30% used, pace -20.0 pts"
                 ),
                 (
