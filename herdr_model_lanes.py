@@ -3153,12 +3153,17 @@ def _claude_main_pace_payload(pace: ClaudeMainPace) -> dict:
 def usage_plan_state(row: UsageRow, now: int) -> str:
     """Classify a quota row for read-only capacity planning."""
     window = row.window
-    if (
-        row.stale
-        or window is None
-        or window.resets_at is None
-        or window.resets_at <= now
-    ):
+    if row.stale or window is None:
+        return "unknown"
+    if window.resets_at is None:
+        # A full long window has capacity, but no active reset to race.
+        if (
+            (window.used_percent, window.remaining_percent) == (0, 100)
+            and window.window_seconds > SURPLUS_RESET_WINDOW_SECS
+        ):
+            return "on_pace"
+        return "unknown"
+    if window.resets_at <= now:
         return "unknown"
     remaining = max(0, min(100, window.remaining_percent))
     if remaining > 0 and row.reset_credits:

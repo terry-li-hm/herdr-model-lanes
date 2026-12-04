@@ -288,7 +288,7 @@ class LegacyNativeReaderTests(unittest.TestCase):
             [(row.window, row.error) for row in rows],
             [(reading.gemini, None), (full, None)],
         )
-        self.assertEqual(quota.usage_plan_state(rows[1], NOW), "unknown")
+        self.assertEqual(quota.usage_plan_state(rows[1], NOW), "on_pace")
         self._assert_calls(1)
 
     def test_valid_public_pro_marker_changes_nothing(self) -> None:

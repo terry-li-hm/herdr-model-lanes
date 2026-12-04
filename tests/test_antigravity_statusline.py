@@ -59,7 +59,7 @@ def _iso(epoch: int) -> str:
 
 
 def _cached_window(
-    used_percent: int, remaining_percent: int, resets_at: int, window_seconds: int
+    used_percent: int, remaining_percent: int, resets_at: int | None, window_seconds: int
 ) -> dict:
     """The four-key window shape antigravity-quota.json stores."""
     return {
@@ -207,6 +207,21 @@ class QuotaNormalizationTests(unittest.TestCase):
             },
         )
 
+    def test_normalizes_untouched_epoch_zero_without_a_reset_clock(self) -> None:
+        windows = self._windows(
+            {"3p-weekly": _bucket(1.0, reset_time="1970-01-01T00:00:00Z")}
+        )
+
+        self.assertEqual(
+            windows,
+            {
+                "3p-weekly": {
+                    "remaining_fraction": 1.0,
+                    **_cached_window(0, 100, None, 604_800),
+                }
+            },
+        )
+
     def test_reset_in_seconds_is_used_when_reset_time_is_absent(self) -> None:
         windows = self._windows({"gemini-5h": _bucket(0.5, reset_in_secs=900)})
 
@@ -250,6 +265,10 @@ class QuotaNormalizationTests(unittest.TestCase):
             {"remaining_fraction": 0.5, "reset_in_seconds": float("nan")},
             {"remaining_fraction": 0.5, "reset_in_seconds": -5_000},
             {"remaining_fraction": 0.5, "reset_in_seconds": 366 * 86_400},
+            _bucket(0.9, reset_time="1970-01-01T00:00:00Z"),
+            _bucket(0.9999, reset_time="1970-01-01T00:00:00Z"),
+            _bucket(1, reset_time="1970-01-01T00:00:00+00:00"),
+            {"remaining_fraction": 1},
             "not-a-bucket",
         ]
         for bad in cases:
@@ -1221,6 +1240,57 @@ class StaleResetRollbackTests(unittest.TestCase):
             self.assertEqual(cached[pool], cached[f"{pool}_weekly"])
             self.assertEqual(cached[pool]["remaining_percent"], remaining)
 
+    def test_untouched_pool_replaces_stale_windows_and_clears_its_epochs(self) -> None:
+        now = int(time.time())
+        weekly_reset = now + 6 * 86_400
+        five_reset = now + 4 * 3_600
+        gemini = _cached_window(5, 95, weekly_reset, 604_800)
+        weekly = _cached_window(34, 66, weekly_reset, 604_800)
+        session = _cached_window(5, 95, five_reset, 18_000)
+        untouched = _bucket(1, reset_time="1970-01-01T00:00:00Z")
+        for reports_session in (True, False):
+            with self.subTest(reports_session=reports_session):
+                self._seed(
+                    {
+                        "gemini": gemini,
+                        "third_party": weekly,
+                        "third_party_weekly": weekly,
+                        "third_party_session": session,
+                        "bucket_resets": {
+                            "gemini-weekly": weekly_reset,
+                            "3p-weekly": weekly_reset,
+                            "3p-5h": five_reset,
+                        },
+                        "fetched_at": now - 10,
+                    }
+                )
+                buckets = {
+                    "gemini-weekly": _bucket(0.4, reset_in_secs=5 * 86_400),
+                    "3p-weekly": untouched,
+                }
+                if reports_session:
+                    buckets["3p-5h"] = untouched
+
+                rc, _, _ = self._run(json.dumps(_payload(buckets)).encode())
+
+                self.assertEqual(rc, 0)
+                cached = json.loads(self.cache.read_text())
+                self.assertEqual(
+                    cached["third_party"], _cached_window(0, 100, None, 604_800)
+                )
+                self.assertEqual(cached["third_party_weekly"], cached["third_party"])
+                if reports_session:
+                    self.assertEqual(
+                        cached["third_party_session"], _cached_window(0, 100, None, 18_000)
+                    )
+                else:
+                    self.assertNotIn("third_party_session", cached)
+                # The resetless pool does not disable rollback for the other pool.
+                self.assertEqual(cached["gemini"], gemini)
+                self.assertEqual(
+                    cached["bucket_resets"], {"gemini-weekly": weekly_reset}
+                )
+
     def test_gemini_only_payload_preserves_cached_third_party(self) -> None:
         now = int(time.time())
         weekly_reset = now + 7 * 86_400
@@ -1412,6 +1482,19 @@ class RenderSegmentsTests(unittest.TestCase):
         self.assertEqual(
             line,
             "Opus 5.5 high | ctx 61K | 3p5h 3% (4h54m) | 3p7d 14% (5d23h) | G 14% | 1t",
+        )
+
+    def test_untouched_primary_pool_renders_without_countdowns(self) -> None:
+        document = {
+            "model": {"display_name": "Claude Opus 5.5"},
+            "quota": dict.fromkeys(
+                ("3p-5h", "3p-weekly"), _bucket(1, reset_time="1970-01-01T00:00:00Z")
+            ),
+        }
+        windows = collector.parse_quota_document(document, self.NOW)
+
+        self.assertEqual(
+            self._render(document, windows), "Opus 5.5 | 3p5h 0% | 3p7d 0%"
         )
 
     def test_a_gpt_model_id_also_switches_to_the_3p_pool(self) -> None:

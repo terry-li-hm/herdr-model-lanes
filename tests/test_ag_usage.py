@@ -522,6 +522,21 @@ class UsageCommandTests(HermeticUsageTests):
         self.assertEqual(quota.usage_plan_state(stale, NOW), "unknown")
         self.assertEqual(quota.usage_plan_state(expired, NOW), "unknown")
 
+    def test_plan_state_without_reset_clock(self) -> None:
+        cases = (
+            ("untouched weekly", window(0, 100, None, 604_800), False, "on_pace"),
+            ("partially used weekly", window(20, 80, None, 604_800), False, "unknown"),
+            ("stale untouched weekly", window(0, 100, None, 604_800), True, "unknown"),
+            ("untouched 5h", window(0, 100, None, 18_000), False, "unknown"),
+            ("untouched 48h", window(0, 100, None, 48 * 3_600), False, "unknown"),
+        )
+        for label, quota_window, stale, expected in cases:
+            with self.subTest(label=label):
+                row = quota.UsageRow(
+                    "antigravity_claude", "AgC", quota_window, stale, None
+                )
+                self.assertEqual(quota.usage_plan_state(row, NOW), expected)
+
     def test_plan_state_only_uses_eligible_earlier_credits(self) -> None:
         weekly = window(11, 89, 6 * 86_400 + 13 * 3_600)
         later = quota.CodexResetCredit(NOW + 8 * 86_400)

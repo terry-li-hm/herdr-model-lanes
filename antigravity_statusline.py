@@ -86,6 +86,7 @@ GEMINI_FIVE_HOUR_ID = "gemini-5h"
 GEMINI_WEEKLY_ID = "gemini-weekly"
 THIRD_PARTY_FIVE_HOUR_ID = "3p-5h"
 THIRD_PARTY_WEEKLY_ID = "3p-weekly"
+_UNSET_RESET = "1970-01-01T00:00:00Z"
 FIVE_HOUR_WINDOW_SECONDS = 5 * 3600
 WEEKLY_WINDOW_SECONDS = 7 * 86400
 # The quota pools the rollback guard judges independently, each with the
@@ -247,11 +248,17 @@ def _normalize_bucket(bucket_id: str, value: object, now: int) -> dict | None:
     fraction = value.get("remaining_fraction")
     if not _is_finite_number(fraction) or not 0 <= fraction <= 1:
         return None
-    resets_at = _resets_at(value, now)
-    if resets_at is None:
-        return None
-    if resets_at < now - RESET_SKEW_SECS or resets_at > now + MAX_RESET_AHEAD_SECS:
-        return None
+    if fraction == 1 and value.get("reset_time") == _UNSET_RESET:
+        # Like the native usage CLI, treat epoch zero as a clock not yet started.
+        resets_at = None
+    else:
+        resets_at = _resets_at(value, now)
+        if (
+            resets_at is None
+            or resets_at <= 0
+            or not now - RESET_SKEW_SECS <= resets_at <= now + MAX_RESET_AHEAD_SECS
+        ):
+            return None
     remaining_percent = round(100 * fraction)
     return {
         "remaining_fraction": fraction,
@@ -416,9 +423,8 @@ def _reset_bucket_for(pool: str, window_seconds: object) -> str | None:
 def _reset_epochs_from_windows(windows: dict[str, dict]) -> dict[str, int]:
     """Reset epochs from the payload, keyed by canonical bucket id.
 
-    Every Gemini and third-party bucket contributes the epoch of its
-    window length; when several buckets share a length, the latest epoch
-    wins.
+    Only buckets with a running reset clock contribute. When several
+    buckets share a pool and window length, the latest epoch wins.
     """
     epochs: dict[str, int] = {}
     for bucket_id, window in windows.items():
@@ -426,9 +432,9 @@ def _reset_epochs_from_windows(windows: dict[str, dict]) -> dict[str, int]:
         if pool is None:
             continue
         key = _reset_bucket_for(pool, window["window_seconds"])
-        if key is None:
-            continue
         epoch = window["resets_at"]
+        if key is None or epoch is None:
+            continue
         if key not in epochs or epoch > epochs[key]:
             epochs[key] = epoch
     return epochs
@@ -535,8 +541,9 @@ def _guarded_cache_update(
     persisted unchanged. Otherwise each pool is judged independently
     against the cached reset epochs: a regressed or omitted pool keeps its
     cached windows and epochs. A healthy pool replaces all of its windows
-    and merges its epochs over the cached ones. None is returned only
-    when every reported pool regressed, leaving the cache untouched.
+    and merges its epochs over the cached ones, or clears them if all
+    reported buckets are untouched. None is returned only when every
+    reported pool regressed, leaving the cache untouched.
     """
     if existing is None or not _cache_is_fresh(existing, now):
         return incoming_windows, incoming_resets
@@ -556,10 +563,10 @@ def _guarded_cache_update(
         pool_resets = {
             key: epoch for key, epoch in incoming_resets.items() if key in keys
         }
-        if pool_resets:
+        if pool_resets or incoming_windows[pool] is not None:
             reported.add(pool)
-            if _pool_is_regressed(pool, pool_resets, existing_resets):
-                regressed.add(pool)
+        if pool_resets and _pool_is_regressed(pool, pool_resets, existing_resets):
+            regressed.add(pool)
         healthy = pool in reported and pool not in regressed
         for suffix in POOL_WINDOW_LENGTHS:
             key = f"{pool}{suffix}"
@@ -569,7 +576,10 @@ def _guarded_cache_update(
                 else _cache_pool_entry(existing.get(key))
             )
         if healthy:
-            planned_resets[pool].update(pool_resets)
+            if pool_resets:
+                planned_resets[pool].update(pool_resets)
+            else:
+                planned_resets[pool] = {}
     if regressed and regressed == reported:
         # Every pool this payload reports still holds pre-reset windows.
         return None
@@ -791,7 +801,7 @@ def _window_segment(
     if window is None:
         return f"{label} n/a", None
     text = f"{label} {window['used_percent']}%"
-    if countdown:
+    if countdown and window["resets_at"] is not None:
         text += f" ({_countdown(window['resets_at'], now)})"
     return text, _level(window["used_percent"], QUOTA_WARN_PERCENT, QUOTA_HIGH_PERCENT)
 
