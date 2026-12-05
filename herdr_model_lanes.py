@@ -139,10 +139,7 @@ CLAUDE_PACE_CACHE_MAX_BYTES = 64 * 1024
 CLAUDE_PACE_MAX_AGE_SECS = 2 * 3_600
 CLAUDE_PACE_MAX_AHEAD_SECS = 60
 CLAUDE_PACE_MAX_RESET_SPAN_SECS = 7 * 86_400
-CLAUDE_PACE_LAG_POINTS = -15.0
 CLAUDE_PACE_SCOPE = "Fable"
-FABLE_OVERALL_BURN_RATIO = 0.65
-FABLE_PROTECTION_BUFFER = 5.0
 GROK_CACHE_FILENAME = "grok-quota.json"
 GLM_CACHE_FILENAME = "glm-quota.json"
 ANTIGRAVITY_CACHE_FILENAME = "antigravity-quota.json"
@@ -232,39 +229,6 @@ class ClaudeMainPace:
         if not self.comparable:
             return None
         return self.overall.utilization > self.fable.utilization
-
-    @property
-    def fable_crowded(self) -> bool | None:
-        if not self.comparable:
-            return None
-        overall_rem = 100.0 - self.overall.utilization
-        fable_rem = 100.0 - self.fable.utilization
-        protected_overall = (
-            FABLE_OVERALL_BURN_RATIO * fable_rem + FABLE_PROTECTION_BUFFER
-        )
-        return fable_rem > 0.0 and overall_rem < protected_overall
-
-    @property
-    def fable_effective_remaining(self) -> float | None:
-        if self.fable is None:
-            return None
-        fable_rem = max(0.0, 100.0 - self.fable.utilization)
-        if not self.comparable:
-            return fable_rem
-        overall_rem = max(0.0, 100.0 - self.overall.utilization)
-        safe_overall = max(0.0, overall_rem - FABLE_PROTECTION_BUFFER)
-        return min(fable_rem, safe_overall / FABLE_OVERALL_BURN_RATIO)
-
-    @property
-    def fable_lagging(self) -> bool | None:
-        if self.fable is None:
-            return None
-        if (
-            self.comparable
-            and 100.0 - self.overall.utilization <= FABLE_PROTECTION_BUFFER
-        ):
-            return False
-        return self.fable.pace_points < CLAUDE_PACE_LAG_POINTS
 
 
 @dataclass(frozen=True)
@@ -3128,7 +3092,7 @@ def _claude_main_pace_lines(
     *,
     fable_anomaly: FableAnomaly | None = None,
 ) -> list[str]:
-    """Text for ``--plan``: one summary line plus concise flag guidance."""
+    """Text for ``--plan``: weekly pace and an optional anomaly warning."""
     summary = (
         "Main Claude weekly pace: "
         f"overall {_format_pace_side(pace.overall)}; "
@@ -3142,27 +3106,6 @@ def _claude_main_pace_lines(
             f"({fable_anomaly.unexplained_delta_pct:+.1f} pts unexplained, "
             f"{_format_anomaly_age(fable_anomaly.age_seconds)} ago)"
         )
-    if pace.fable_lagging:
-        lines.append(
-            "Fable is lagging its weekly pace: work down ready, verifiable, "
-            "zero-debt Fable jobs while the surplus guardrails hold"
-        )
-    if pace.fable_crowded is True:
-        overall_used = f"{pace.overall.utilization:g}"
-        raw_rem = round(max(0.0, 100.0 - pace.fable.utilization))
-        safe_rem = round(pace.fable_effective_remaining or 0.0)
-        if 100.0 - pace.overall.utilization <= FABLE_PROTECTION_BUFFER:
-            lines.append(
-                f"Main Claude overall ({overall_used}%) leaves 0% safe spendable Fable "
-                f"above the 5% overall reserve (Fable {raw_rem}% raw left): "
-                "keep non-Fable Opus work off main Claude and stop Fable work."
-            )
-        else:
-            lines.append(
-                f"Main Claude overall ({overall_used}%) caps safe spendable Fable at "
-                f"{safe_rem}% above the 5% overall reserve (Fable {raw_rem}% raw left): "
-                "keep non-Fable Opus work off main Claude."
-            )
     return lines
 
 
@@ -3189,7 +3132,6 @@ def _claude_main_pace_payload(pace: ClaudeMainPace) -> dict:
         "overall": _pace_reading_to_dict(pace.overall),
         "fable": _pace_reading_to_dict(pace.fable),
         "overall_ahead_of_fable": pace.overall_ahead_of_fable,
-        "fable_lagging": pace.fable_lagging,
     }
 
 

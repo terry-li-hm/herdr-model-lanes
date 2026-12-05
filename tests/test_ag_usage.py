@@ -1024,19 +1024,11 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         self.assert_pace_line(
             out, "60% used, pace +10.0 pts", "30% used, pace -20.0 pts"
         )
-        self.assertIn(
-            "Fable is lagging its weekly pace: work down ready, verifiable, "
-            "zero-debt Fable jobs while the surplus guardrails hold",
-            out,
-        )
-        # Pace lines sit between the provider rows and the old recommendation.
+        # The pace summary sits between the provider rows and the recommendation.
         self.assertLess(
             out.index("Cursor monthly (Cu)"), out.index("Main Claude weekly")
         )
-        self.assertLess(
-            out.index("Main Claude weekly"),
-            out.index("Fable is lagging its weekly pace"),
-        )
+        self.assertTrue(out.splitlines()[-2].startswith("Main Claude weekly pace:"))
         self.assertTrue(
             out.rstrip().endswith(
                 "surplus Codex weekly (Cx): work down the ready, verifiable job list; "
@@ -1047,9 +1039,7 @@ class ClaudeMainPaceTests(HermeticUsageTests):
 
         pace = self.pace_json()
 
-        self.assertEqual(
-            set(pace), {"overall", "fable", "overall_ahead_of_fable", "fable_lagging"}
-        )
+        self.assertEqual(set(pace), {"overall", "fable", "overall_ahead_of_fable"})
         self.assertEqual(
             pace["overall"],
             {
@@ -1062,95 +1052,30 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         )
         self.assertEqual(pace["fable"]["pace_points"], -20.0)
         self.assertIs(pace["overall_ahead_of_fable"], True)
-        self.assertIs(pace["fable_lagging"], True)
 
-    def test_crowded_fable_with_safe_headroom_still_lags(self) -> None:
-        self.seed(overall=82, fable=54, resets_at=NOW + round(WEEK * 0.278))
-        pace = quota.read_claude_main_pace(self.state, NOW)
-
-        self.assertIs(pace.fable_crowded, True)
-        self.assertEqual(pace.fable_effective_remaining, 20.0)
-        self.assertIs(pace.fable_lagging, True)
-        self.assertEqual(
-            quota._claude_main_pace_lines(pace)[1:],
-            [
-                (
-                    "Fable is lagging its weekly pace: work down ready, verifiable, "
-                    "zero-debt Fable jobs while the surplus guardrails hold"
-                ),
-                (
-                    "Main Claude overall (82%) caps safe spendable Fable at 20% "
-                    "above the 5% overall reserve (Fable 46% raw left): "
-                    "keep non-Fable Opus work off main Claude."
-                ),
-            ],
-        )
-        payload = self.pace_json()
-        self.assertEqual(
-            set(payload),
-            {"overall", "fable", "overall_ahead_of_fable", "fable_lagging"},
-        )
-        self.assertIs(payload["fable_lagging"], True)
-
-    def test_fable_stops_lagging_at_or_below_overall_reserve(self) -> None:
-        resets_at = NOW + round(WEEK * 0.278)
-        for overall in (95, 97):
-            with self.subTest(overall=overall):
-                self.seed(overall=overall, fable=54, resets_at=resets_at)
+    def test_high_overall_and_low_fable_pace_is_telemetry_only(self) -> None:
+        resets_at = NOW + WEEK // 4  # 75% of the week elapsed.
+        for overall, fable in ((82, 54), (95, 54), (97, 30)):
+            with self.subTest(overall=overall, fable=fable):
+                self.seed(overall=overall, fable=fable, resets_at=resets_at)
                 pace = quota.read_claude_main_pace(self.state, NOW)
 
-                self.assertIs(pace.fable_crowded, True)
-                self.assertEqual(pace.fable_effective_remaining, 0.0)
-                self.assertIs(pace.fable_lagging, False)
-                self.assertIs(self.pace_json()["fable_lagging"], False)
+                self.assertIs(pace.comparable, True)
+                self.assertIs(pace.overall_ahead_of_fable, True)
                 self.assertEqual(
-                    quota._claude_main_pace_lines(pace)[1:],
+                    quota._claude_main_pace_lines(pace),
                     [
                         (
-                            f"Main Claude overall ({overall}%) leaves 0% safe spendable "
-                            "Fable above the 5% overall reserve (Fable 46% raw left): "
-                            "keep non-Fable Opus work off main Claude and stop Fable work."
+                            f"Main Claude weekly pace: overall {overall}% used, "
+                            f"pace {overall - 75:+.1f} pts; Fable {fable}% used, "
+                            f"pace {fable - 75:+.1f} pts"
                         ),
                     ],
                 )
-
-    def test_fable_still_lags_just_above_overall_reserve(self) -> None:
-        self.seed(overall=94.35, fable=54, resets_at=NOW + round(WEEK * 0.278))
-        pace = quota.read_claude_main_pace(self.state, NOW)
-
-        self.assertIs(pace.fable_crowded, True)
-        self.assertAlmostEqual(pace.fable_effective_remaining, 1.0)
-        self.assertIs(pace.fable_lagging, True)
-
-    def test_fable_crowding_boundary_is_strict(self) -> None:
-        self.seed(overall=49.5, fable=30)
-        pace = quota.read_claude_main_pace(self.state, NOW)
-
-        self.assertIs(pace.fable_crowded, False)
-        self.assertEqual(pace.fable_effective_remaining, 70.0)
-
-        self.seed(overall=49.6, fable=30)
-        pace = quota.read_claude_main_pace(self.state, NOW)
-
-        self.assertIs(pace.fable_crowded, True)
-
-    def test_exhausted_fable_is_not_crowded(self) -> None:
-        self.seed(overall=99, fable=100)
-        pace = quota.read_claude_main_pace(self.state, NOW)
-
-        self.assertIs(pace.fable_crowded, False)
-        self.assertEqual(pace.fable_effective_remaining, 0.0)
-
-    def test_uncomparable_fable_keeps_raw_headroom_and_lagging(self) -> None:
-        self.seed(fable=30)
-        for overall in (None, 97):
-            with self.subTest(overall=overall):
-                self.seed(overall=overall, resets_at=HALF_WEEK_RESET + 1)
-                pace = quota.read_claude_main_pace(self.state, NOW)
-
-                self.assertIs(pace.fable_crowded, None)
-                self.assertEqual(pace.fable_effective_remaining, 70.0)
-                self.assertIs(pace.fable_lagging, True)
+                self.assertEqual(
+                    set(quota._claude_main_pace_payload(pace)),
+                    {"overall", "fable", "overall_ahead_of_fable"},
+                )
 
     def test_elapsed_percent_is_measured_at_observation_not_now(self) -> None:
         # Observed an hour ago with exactly half the week elapsed then. Measuring
@@ -1169,7 +1094,6 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         self.assertEqual(pace["overall"]["pace_points"], 0.0)
         self.assertEqual(pace["fable"]["pace_points"], 0.0)
         self.assertIs(pace["overall_ahead_of_fable"], False)
-        self.assertIs(pace["fable_lagging"], False)
 
     def test_each_side_is_independently_useful(self) -> None:
         self.seed(overall=40)
@@ -1179,18 +1103,18 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         self.assertIsNotNone(pace["overall"])
         self.assertIsNone(pace["fable"])
         self.assertIsNone(pace["overall_ahead_of_fable"])
-        self.assertIsNone(pace["fable_lagging"])
+        self.assertFalse(quota.read_claude_main_pace(self.state, NOW).comparable)
 
         self.seed(fable=20, clear=True)
 
-        self.assert_pace_line(self.run_plan(), "n/a", "20% used, pace -30.0 pts")
         out = self.run_plan()
-        self.assertIn("Fable is lagging its weekly pace", out)
+        self.assert_pace_line(out, "n/a", "20% used, pace -30.0 pts")
         self.assertNotIn("ahead of Fable", out)
         pace = self.pace_json()
         self.assertIsNone(pace["overall"])
-        self.assertIs(pace["fable_lagging"], True)
+        self.assertEqual(pace["fable"]["utilization"], 20.0)
         self.assertIsNone(pace["overall_ahead_of_fable"])
+        self.assertFalse(quota.read_claude_main_pace(self.state, NOW).comparable)
 
     def test_equal_utilization_is_not_ahead(self) -> None:
         self.seed(overall=50, fable=50)
@@ -1199,20 +1123,7 @@ class ClaudeMainPaceTests(HermeticUsageTests):
 
         self.assert_pace_line(out, "50% used, pace +0.0 pts", "50% used, pace +0.0 pts")
         self.assertNotIn("ahead of Fable", out)
-        self.assertNotIn("lagging", out)
         self.assertIs(self.pace_json()["overall_ahead_of_fable"], False)
-
-    def test_exact_lag_threshold_is_not_lagging(self) -> None:
-        self.seed(overall=60, fable=35)
-
-        self.assertEqual(self.pace_json()["fable"]["pace_points"], -15.0)
-        self.assertIs(self.pace_json()["fable_lagging"], False)
-        self.assertNotIn("lagging", self.run_plan())
-
-        self.seed(overall=60, fable=35.0 - 1e-9)
-
-        self.assertIs(self.pace_json()["fable_lagging"], True)
-        self.assertIn("Fable is lagging", self.run_plan())
 
     def test_reset_mismatch_keeps_both_sides_but_no_comparison(self) -> None:
         self.seed(overall=60, fable=30, resets_at=NOW + WEEK // 2)
@@ -1230,19 +1141,18 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         self.assertIsNotNone(pace["overall"])
         self.assertIsNotNone(pace["fable"])
         self.assertIsNone(pace["overall_ahead_of_fable"])
-        self.assertIs(pace["fable_lagging"], True)
+        self.assertFalse(quota.read_claude_main_pace(self.state, NOW).comparable)
         out = self.run_plan()
         self.assertIn("Main Claude weekly pace:", out)
         self.assertNotIn("ahead of Fable", out)
 
-    def test_raw_values_drive_flags_without_rounding(self) -> None:
-        # 35.0000001 prints as 35% but is strictly above the threshold.
-        self.seed(overall=61, fable=35.0000001)
+    def test_utilization_comparison_uses_unrounded_values(self) -> None:
+        self.seed(overall=35.0000001, fable=35)
 
-        out = self.run_plan()
-
-        self.assertIn("Fable 35% used, pace -15.0 pts", out)
-        self.assertIs(self.pace_json()["fable_lagging"], False)
+        self.assert_pace_line(
+            self.run_plan(), "35% used, pace -15.0 pts", "35% used, pace -15.0 pts"
+        )
+        self.assertIs(self.pace_json()["overall_ahead_of_fable"], True)
 
     # -- profile binding --------------------------------------------------
 
@@ -1272,7 +1182,7 @@ class ClaudeMainPaceTests(HermeticUsageTests):
             pace = self.pace_json()
 
         self.assertEqual(pace["overall"]["utilization"], 60.0)
-        self.assertIs(pace["fable_lagging"], True)
+        self.assertEqual(pace["fable"]["utilization"], 30.0)
 
     def test_other_direct_profile_state_dirs_are_unavailable(self) -> None:
         self.seed(overall=60, fable=30)
@@ -1309,7 +1219,6 @@ class ClaudeMainPaceTests(HermeticUsageTests):
                 "overall": None,
                 "fable": None,
                 "overall_ahead_of_fable": None,
-                "fable_lagging": None,
             },
         )
         self.assert_pace_line(self.run_plan(), "n/a", "n/a")
@@ -1532,7 +1441,6 @@ class ClaudeMainPaceTests(HermeticUsageTests):
 
                 self.assertIsNone(pace["fable"], label)
                 self.assertIsNone(pace["overall_ahead_of_fable"], label)
-                self.assertIsNone(pace["fable_lagging"], label)
                 self.assertEqual(pace["overall"]["utilization"], 60.0, label)
 
     def test_oversized_integers_in_either_native_reader_never_stop_the_planner(
@@ -1583,7 +1491,6 @@ class ClaudeMainPaceTests(HermeticUsageTests):
                 self.assertIsNone(pace["overall"])
                 self.assertEqual(pace["fable"]["utilization"], 30.0)
                 self.assertIsNone(pace["overall_ahead_of_fable"])
-                self.assertIs(pace["fable_lagging"], True)
 
         for label, document in scoped_cases.items():
             with self.subTest(reader="scoped", field=label):
@@ -1599,7 +1506,6 @@ class ClaudeMainPaceTests(HermeticUsageTests):
                 self.assertIsNone(pace["fable"])
                 self.assertEqual(pace["overall"]["utilization"], 60.0)
                 self.assertIsNone(pace["overall_ahead_of_fable"])
-                self.assertIsNone(pace["fable_lagging"])
 
     def test_pace_reader_exception_keeps_rows_recommendation_and_exit_code(
         self,
@@ -1624,7 +1530,6 @@ class ClaudeMainPaceTests(HermeticUsageTests):
                 "overall": None,
                 "fable": None,
                 "overall_ahead_of_fable": None,
-                "fable_lagging": None,
             },
         )
 
@@ -1746,15 +1651,14 @@ class ClaudeMainPaceTests(HermeticUsageTests):
             if line.startswith("Main Claude weekly pace:")
         )
         self.assertEqual(
-            lines[pace_index + 1],
-            "Fable burn anomaly: +12.0 pts vs 0.0 pts local (+12.0 pts unexplained, 2h15m ago)",
-        )
-        self.assertEqual(
-            sum(line.startswith("Fable burn anomaly:") for line in lines), 1
-        )
-        self.assertNotIn("overall is ahead of Fable", lines)
-        self.assertTrue(
-            lines[pace_index + 2].startswith("Fable is lagging its weekly pace:")
+            lines[pace_index:-1],
+            [
+                (
+                    "Main Claude weekly pace: overall 60% used, pace +10.0 pts; "
+                    "Fable 30% used, pace -20.0 pts"
+                ),
+                "Fable burn anomaly: +12.0 pts vs 0.0 pts local (+12.0 pts unexplained, 2h15m ago)",
+            ],
         )
         self.assertTrue(lines[-1].endswith("do not create work for quota alone"))
 
@@ -1764,7 +1668,7 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         )
         self.assertEqual(
             set(payload["claude_main_pace"]),
-            {"overall", "fable", "overall_ahead_of_fable", "fable_lagging"},
+            {"overall", "fable", "overall_ahead_of_fable"},
         )
 
     def test_plan_anomaly_age_and_reset_jitter_boundaries(self) -> None:
@@ -1891,41 +1795,6 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         self.assertEqual(payload["claude_main_pace"]["fable"]["utilization"], 30.0)
         self.assertTrue(
             payload["recommendation"].endswith("do not create work for quota alone")
-        )
-
-    def test_pace_lines_include_fable_lagging_guidance(self) -> None:
-        pace = quota.ClaudeMainPace(
-            overall=quota.ClaudePaceReading(
-                utilization=45.0,
-                elapsed_percent=50.0,
-                pace_points=-5.0,
-                observed_at=NOW,
-                resets_at=HALF_WEEK_RESET,
-            ),
-            fable=quota.ClaudePaceReading(
-                utilization=30.0,
-                elapsed_percent=50.0,
-                pace_points=-20.0,
-                observed_at=NOW,
-                resets_at=HALF_WEEK_RESET,
-            ),
-        )
-
-        # ``overall_ahead_of_fable`` and ``fable_lagging`` are derived properties.
-        self.assertIs(pace.overall_ahead_of_fable, True)
-        self.assertIs(pace.fable_lagging, True)
-        self.assertEqual(
-            quota._claude_main_pace_lines(pace),
-            [
-                (
-                    "Main Claude weekly pace: overall 45% used, pace -5.0 pts; "
-                    "Fable 30% used, pace -20.0 pts"
-                ),
-                (
-                    "Fable is lagging its weekly pace: work down ready, verifiable, "
-                    "zero-debt Fable jobs while the surplus guardrails hold"
-                ),
-            ],
         )
 
 
