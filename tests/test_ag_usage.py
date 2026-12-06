@@ -611,6 +611,33 @@ class UsageCommandTests(HermeticUsageTests):
         self.assertLess(quota._lane_health(row.window, NOW), 0.95)
         self.assertEqual(quota.usage_plan_state(row, NOW), "conserve")
 
+    def test_plan_state_antigravity_weekly_reserve_floor(self) -> None:
+        cases = (
+            ("behind linear pace", window(33, 67, int(5.84 * 86_400)), "on_pace"),
+            ("at reserve floor", window(75, 25, 4 * 86_400), "on_pace"),
+            ("below reserve floor", window(76, 24, 4 * 86_400), "conserve"),
+            ("below reserve but ahead of pace", window(76, 24, 24 * 3_600), "conserve"),
+            ("surplus takes precedence", window(80, 20, 12 * 3_600), "surplus"),
+        )
+        for label, quota_window, expected in cases:
+            with self.subTest(label=label):
+                row = quota.UsageRow("antigravity", "Ag", quota_window, False, None)
+                self.assertEqual(quota.usage_plan_state(row, NOW), expected)
+
+    def test_plan_state_antigravity_reserve_floor_does_not_apply_to_other_rows(self) -> None:
+        cases = (
+            ("codex", window(33, 67, int(5.84 * 86_400)), "conserve"),
+            ("antigravity_claude", window(33, 67, int(5.84 * 86_400)), "conserve"),
+            ("antigravity_claude", window(76, 24, 24 * 3_600), "on_pace"),
+            ("antigravity", window(50, 50, 4 * 3_600, 18_000), "conserve"),
+            ("antigravity", window(76, 24, 3_600, 18_000), "on_pace"),
+            ("antigravity", window(76, 24, 3_600, 48 * 3_600), "on_pace"),
+        )
+        for name, quota_window, expected in cases:
+            with self.subTest(provider=name, window=quota_window):
+                row = quota.UsageRow(name, name, quota_window, False, None)
+                self.assertEqual(quota.usage_plan_state(row, NOW), expected)
+
     def test_plan_state_tolerates_rounded_weekly_boundary(self) -> None:
         row = quota.UsageRow(
             "codex",

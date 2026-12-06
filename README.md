@@ -279,10 +279,12 @@ Use `ag usage --json --providers codex claude antigravity antigravity_claude` to
 means the window is missing, stale, expired, or has no reset time. `surplus`
 means a window longer than 48 hours resets within the next 48 hours and has
 a positive remaining quota share at least twice its remaining time share.
-Outside that surplus case, less than 20% remaining is `conserve`, including
-near reset when surplus health is insufficient. Windows more than 5% behind
-pace are also `conserve`; this planning tolerance absorbs rounded provider
-data. All other windows are `on_pace`. The picker is unchanged.
+Outside that surplus case, the Antigravity Gemini weekly window uses a flat
+25% reserve floor: below 25% remaining is `conserve`, and 25% or more is
+`on_pace` regardless of pace. Other windows, including the Gemini five-hour
+fallback and the Antigravity Claude/GPT pool, are `conserve` below 20%
+remaining or when more than 5% behind pace; this tolerance absorbs rounded
+provider data. Otherwise they are `on_pace`. The picker is unchanged.
 
 When there is surplus, the summary recommends: “work down the ready,
 verifiable job list; do not create work for quota alone”. Capacity is not
