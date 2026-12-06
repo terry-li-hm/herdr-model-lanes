@@ -1268,7 +1268,7 @@ def _load_antigravity_window(raw: object) -> QuotaWindow | None:
 
 
 def load_antigravity_cache(path: Path) -> AntigravityUsage | None:
-    """Read a cache that carries no source stamp from the removed selector."""
+    """Read an unstamped cache, using the oldest recorded pool for its age."""
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict) or raw.get("source") is not None:
@@ -1279,7 +1279,14 @@ def load_antigravity_cache(path: Path) -> AntigravityUsage | None:
         }
         if windows["gemini"] is None and windows["third_party"] is None:
             return None
-        return AntigravityUsage(fetched_at=int(raw["fetched_at"]), **windows)
+        fetched_at = int(raw["fetched_at"])
+        pool_fetched_at = raw.get("pool_fetched_at")
+        if isinstance(pool_fetched_at, dict) and pool_fetched_at:
+            from antigravity_statusline import parse_pool_fetched_at
+
+            for ts in parse_pool_fetched_at(pool_fetched_at).values():
+                fetched_at = min(fetched_at, int(ts))
+        return AntigravityUsage(fetched_at=fetched_at, **windows)
     except (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
         return None
 

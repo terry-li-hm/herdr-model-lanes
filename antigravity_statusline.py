@@ -28,16 +28,15 @@ A non-idle session can still be stale: one started before a global quota
 reset reports the pre-reset windows, with earlier reset timestamps, until
 its next API response. Before overwriting, the collector therefore
 re-reads the existing cache (bounded to 64 KiB, and treated as absent
-when missing, unreadable, oversized or invalid) and, when that cache was
-written within the last half hour, judges the Gemini and third-party
-pools independently against its reset epochs — recorded additively under
-``bucket_resets``, and for legacy caches derived from the stored
-windows. A pool whose weekly or 5-hour reset epoch trails the fresh
-cache is a rollback: the write keeps the cached window and epochs for
-that pool, and is skipped outright when every reported pool regressed,
-so the shared cache never ping-pongs backwards. Forward resets and
-same-epoch consumption updates persist normally; the rendered status
-line is never affected by the guard.
+when missing, unreadable, oversized or invalid). It judges each pool
+refreshed within the last half hour against its cached reset epochs —
+recorded under ``bucket_resets``, or derived from the stored windows.
+A pool whose weekly or 5-hour reset epoch trails the fresh cache is a
+rollback: the write keeps that pool's windows, epochs and timestamp.
+Mixed-age writes record the timestamps under ``pool_fetched_at``; writes
+with a rollback and no change to any healthy pool are skipped. Forward
+resets and same-epoch consumption updates persist normally; the rendered
+status line is never affected by the guard.
 
 The rendered line reads, left to right: model and reasoning effort, context
 depth in tokens, the active pool's 5h and weekly windows, a one-number
@@ -105,9 +104,10 @@ DOWNSTREAM_TIMEOUT_SECS = 1
 MAX_RESET_AHEAD_SECS = 365 * 24 * 60 * 60
 # A reset timestamp a little in the past is clock skew, not a stale window.
 RESET_SKEW_SECS = 60
-# A cache written within this window is defended against older sessions
+# A pool refreshed within this window is defended against older sessions
 # that still hold pre-reset quota buckets in memory.
 STALE_GUARD_MAX_AGE_SECS = 30 * 60
+MAX_FETCH_EPOCH = 253_402_300_799  # 9999-12-31 23:59:59 UTC
 # The existing cache is re-read before every guarded write; anything
 # larger than this is treated as no cache at all.
 MAX_CACHE_BYTES = 65536
@@ -320,6 +320,7 @@ def save_cache(
     third_party: dict | None = None,
     *,
     bucket_resets: dict[str, int] | None = None,
+    pool_fetched_at: dict[str, int] | None = None,
     gemini_weekly: dict | None = None,
     gemini_session: dict | None = None,
     third_party_weekly: dict | None = None,
@@ -333,6 +334,8 @@ def save_cache(
     session windows. Callers that pass only a Gemini window keep writing
     the legacy two-key payload. A non-empty ``bucket_resets`` map is
     stored alongside the windows to guard against pre-reset rollbacks.
+    Pool timestamps are stored only when a pool is older or newer than
+    the top-level write timestamp.
     """
     payload: dict[str, dict | int] = {}
     for key, entry in (
@@ -359,6 +362,8 @@ def save_cache(
         }
         if resets:
             payload["bucket_resets"] = resets
+    if pool_fetched_at and any(ts != fetched_at for ts in pool_fetched_at.values()):
+        payload["pool_fetched_at"] = pool_fetched_at
     encoded = json.dumps(payload).encode("utf-8")
     directory = path.parent
     directory.mkdir(parents=True, mode=0o700, exist_ok=True)
@@ -403,12 +408,22 @@ def _read_existing_cache(path: Path) -> dict | None:
     return None
 
 
-def _cache_is_fresh(existing: dict, now: int) -> bool:
-    """True when the existing cache is recent enough to be defended."""
-    fetched_at = existing.get("fetched_at")
-    if not _is_finite_number(fetched_at):
-        return False
-    return now - STALE_GUARD_MAX_AGE_SECS <= fetched_at <= now + RESET_SKEW_SECS
+def parse_pool_fetched_at(raw: object) -> dict[str, int | float]:
+    """Read optional cache metadata, ignoring unknown pools and invalid epochs."""
+    if not isinstance(raw, dict):
+        return {}
+    epochs: dict[str, int | float] = {}
+    for pool in POOL_RESET_KEYS:
+        epoch = raw.get(pool)
+        # Range checks also reject NaN, infinity and oversized integers
+        # without converting the latter to float.
+        if (
+            isinstance(epoch, (int, float))
+            and not isinstance(epoch, bool)
+            and 1 <= epoch <= MAX_FETCH_EPOCH
+        ):
+            epochs[pool] = epoch
+    return epochs
 
 
 def _reset_bucket_for(pool: str, window_seconds: object) -> str | None:
@@ -528,65 +543,115 @@ def _cache_pool_entry(entry: object) -> dict | None:
     return window
 
 
+def _reset_epochs_match(left: float | None, right: float | None) -> bool:
+    if left is None or right is None:
+        return left is right
+    return abs(left - right) <= RESET_SKEW_SECS
+
+
+def _pool_matches_cache(
+    pool: str,
+    windows: dict[str, dict | None],
+    resets: dict[str, int],
+    existing: dict,
+    existing_resets: dict[str, int],
+) -> bool:
+    for suffix in POOL_WINDOW_LENGTHS:
+        key = f"{pool}{suffix}"
+        planned, raw = windows[key], existing.get(key)
+        if planned is None:
+            if raw is not None:
+                return False
+            continue
+        cached = _cache_pool_entry(raw)
+        if (
+            cached is None
+            or any(
+                planned[field] != cached[field]
+                for field in ("used_percent", "remaining_percent", "window_seconds")
+            )
+            or not _reset_epochs_match(planned["resets_at"], cached["resets_at"])
+        ):
+            return False
+    return all(
+        _reset_epochs_match(resets.get(key), existing_resets.get(key))
+        for key in POOL_RESET_KEYS[pool]
+    )
+
+
 def _guarded_cache_update(
     existing: dict | None,
     now: int,
     incoming_windows: dict[str, dict | None],
     incoming_resets: dict[str, int],
-) -> tuple[dict[str, dict | None], dict[str, int]] | None:
-    """The windows and reset epochs main() may persist, or None to skip.
+) -> tuple[dict[str, dict | None], dict[str, int], dict[str, int]] | None:
+    """Plan windows, reset epochs and pool timestamps, or skip the write.
 
-    With no fresh cache to defend — the file missing, unreadable, or
-    older than ``STALE_GUARD_MAX_AGE_SECS`` — the incoming reading is
-    persisted unchanged. Otherwise each pool is judged independently
-    against the cached reset epochs: a regressed or omitted pool keeps its
-    cached windows and epochs. A healthy pool replaces all of its windows
-    and merges its epochs over the cached ones, or clears them if all
-    reported buckets are untouched. None is returned only when every
-    reported pool regressed, leaving the cache untouched.
+    A fresh pool is preserved unchanged if regressed or omitted. Healthy
+    pools replace their windows and merge their epochs over any fresh
+    cached ones (or clear them when all reported buckets are untouched).
+    When a pool regressed, write only if some healthy pool changed.
     """
-    if existing is None or not _cache_is_fresh(existing, now):
-        return incoming_windows, incoming_resets
+    if existing is None:
+        return incoming_windows, incoming_resets, {}
+    cached_times = parse_pool_fetched_at(existing.get("pool_fetched_at"))
+    fresh_times: dict[str, int] = {}
+    for pool in POOL_RESET_KEYS:
+        ts = cached_times.get(pool, existing.get("fetched_at"))
+        if (
+            isinstance(ts, (int, float))
+            and not isinstance(ts, bool)
+            and now - STALE_GUARD_MAX_AGE_SECS <= ts <= now + RESET_SKEW_SECS
+        ):
+            fresh_times[pool] = int(ts)
+    if not fresh_times:
+        return incoming_windows, incoming_resets, {}
+
     existing_resets = _reset_epochs_from_cache(existing)
-    planned_windows = {}
-    planned_resets = {
-        pool: {
-            key: epoch
-            for key, epoch in existing_resets.items()
-            if key in POOL_RESET_KEYS[pool]
-        }
-        for pool in POOL_RESET_KEYS
-    }
-    reported: set[str] = set()
-    regressed: set[str] = set()
+    planned_windows = incoming_windows.copy()
+    planned_resets: dict[str, int] = {}
+    pool_fetched_at: dict[str, int] = {}
+    healthy_pools: set[str] = set()
+    regressed = False
     for pool, keys in POOL_RESET_KEYS.items():
         pool_resets = {
-            key: epoch for key, epoch in incoming_resets.items() if key in keys
+            key: incoming_resets[key] for key in keys if key in incoming_resets
         }
-        if pool_resets or incoming_windows[pool] is not None:
-            reported.add(pool)
-        if pool_resets and _pool_is_regressed(pool, pool_resets, existing_resets):
-            regressed.add(pool)
-        healthy = pool in reported and pool not in regressed
-        for suffix in POOL_WINDOW_LENGTHS:
-            key = f"{pool}{suffix}"
-            planned_windows[key] = (
-                incoming_windows[key]
-                if healthy
-                else _cache_pool_entry(existing.get(key))
-            )
-        if healthy:
+        cached_at = fresh_times.get(pool)
+        cached_resets = (
+            {key: existing_resets[key] for key in keys if key in existing_resets}
+            if cached_at is not None
+            else {}
+        )
+        rollback = cached_at is not None and _pool_is_regressed(
+            pool, pool_resets, cached_resets
+        )
+        regressed |= rollback
+        if not rollback and (pool_resets or incoming_windows[pool] is not None):
+            healthy_pools.add(pool)
             if pool_resets:
-                planned_resets[pool].update(pool_resets)
-            else:
-                planned_resets[pool] = {}
-    if regressed and regressed == reported:
-        # Every pool this payload reports still holds pre-reset windows.
+                planned_resets.update(cached_resets | pool_resets)
+            pool_fetched_at[pool] = now
+        elif cached_at is not None:
+            # Reset metadata alone can still defend a pool whose windows are missing.
+            if cached_resets:
+                pool_fetched_at[pool] = cached_at
+            for suffix in POOL_WINDOW_LENGTHS:
+                key = f"{pool}{suffix}"
+                entry = _cache_pool_entry(existing.get(key))
+                planned_windows[key] = entry
+                if entry is not None:
+                    pool_fetched_at[pool] = cached_at
+            planned_resets.update(cached_resets)
+
+    if regressed and all(
+        _pool_matches_cache(
+            pool, planned_windows, planned_resets, existing, existing_resets
+        )
+        for pool in healthy_pools
+    ):
         return None
-    merged: dict[str, int] = {}
-    for epochs in planned_resets.values():
-        merged.update(epochs)
-    return planned_windows, merged
+    return planned_windows, planned_resets, pool_fetched_at
 
 
 def session_is_current(document: object, now: int) -> bool:
@@ -1059,13 +1124,14 @@ def main(argv: list[str] | None = None) -> int:
                     _reset_epochs_from_windows(windows),
                 )
                 if update is not None:
-                    planned, resets = update
+                    planned, resets, pool_fetched_at = update
                     save_cache(
                         cache_path,
                         now,
                         planned["gemini"],
                         third_party=planned["third_party"],
                         bucket_resets=resets,
+                        pool_fetched_at=pool_fetched_at,
                         gemini_weekly=planned["gemini_weekly"],
                         gemini_session=planned["gemini_session"],
                         third_party_weekly=planned["third_party_weekly"],

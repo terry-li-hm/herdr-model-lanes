@@ -955,6 +955,11 @@ class StaleResetRollbackTests(unittest.TestCase):
         """Install an existing shared cache exactly as given."""
         self.cache.write_text(json.dumps(payload))
 
+    def _run_quota_at(self, now: int, quota: dict) -> None:
+        with mock.patch.object(collector.time, "time", return_value=now):
+            rc, _, errors = self._run(json.dumps(_payload(quota)).encode())
+        self.assertEqual(rc, 0, errors)
+
     def test_live_bug_pre_reset_weekly_from_an_older_session_is_rejected(self) -> None:
         # 2026-11-26: a post-reset session cached the tightest 5h window
         # at 99% with gemini-weekly 7 days out, and an older non-idle tab
@@ -1127,6 +1132,149 @@ class StaleResetRollbackTests(unittest.TestCase):
         self.assertEqual(cached["third_party"]["remaining_percent"], 50)
         self.assertEqual(cached["third_party"]["window_seconds"], 604_800)
         self.assertGreaterEqual(cached["fetched_at"], now)
+
+    def test_rollback_skips_only_when_healthy_windows_and_epochs_match(self) -> None:
+        now = 1_795_341_005
+        gemini_reset = now + 7 * 86_400
+        third_reset = now + 5 * 86_400
+        skew = collector.RESET_SKEW_SECS
+        for case, window_delta, bucket_delta, should_write in (
+            ("within skew", skew, skew, False),
+            ("untouched", None, None, False),
+            ("window epoch changes", skew + 1, 0, True),
+            ("bucket epoch changes", 0, skew + 1, True),
+            ("reset clock starts", None, None, True),
+        ):
+            with self.subTest(case=case):
+                window_epoch = None if window_delta is None else third_reset - window_delta
+                third_window = _cached_window(0, 100, window_epoch, 604_800)
+                resets = {"gemini-weekly": gemini_reset}
+                if bucket_delta is not None:
+                    resets["3p-weekly"] = third_reset - bucket_delta
+                self._seed(
+                    {
+                        "gemini": _cached_window(1, 99, gemini_reset, 604_800),
+                        "third_party": third_window,
+                        "third_party_weekly": third_window,
+                        "bucket_resets": resets,
+                        "fetched_at": now - 600,
+                    }
+                )
+                before = self.cache.read_text()
+                third_reset_time = (
+                    "1970-01-01T00:00:00Z" if case == "untouched" else _iso(third_reset)
+                )
+                self._run_quota_at(
+                    now,
+                    {
+                        "gemini-weekly": _bucket(0.8, reset_in_secs=6 * 86_400),
+                        "3p-weekly": _bucket(1, reset_time=third_reset_time),
+                    },
+                )
+                after = self.cache.read_text()
+                if should_write:
+                    self.assertNotEqual(after, before)
+                    self.assertEqual(json.loads(after)["fetched_at"], now)
+                else:
+                    self.assertEqual(after, before)
+
+    def test_changed_pool_does_not_extend_a_regressed_pools_guard(self) -> None:
+        now = 1_795_341_005
+        newer_gemini_reset = now + 7 * 86_400
+        older_gemini_reset = now + 6 * 86_400
+        quota = {
+            "gemini-weekly": _bucket(1, reset_time=_iso(newer_gemini_reset)),
+            "3p-weekly": _bucket(0.6, reset_time=_iso(now + 5 * 86_400)),
+        }
+        self._run_quota_at(now, quota)
+        quota["gemini-weekly"] = _bucket(0.8, reset_time=_iso(older_gemini_reset))
+        guard_age = collector.STALE_GUARD_MAX_AGE_SECS
+        for age, remaining in ((600, 55), (guard_age, 50), (guard_age + 1, 45)):
+            with self.subTest(age=age):
+                quota["3p-weekly"]["remaining_fraction"] = remaining / 100
+                self._run_quota_at(now + age, quota)
+                cached = json.loads(self.cache.read_text())
+                self.assertEqual(cached["fetched_at"], now + age)
+                self.assertEqual(cached["third_party"]["remaining_percent"], remaining)
+                gemini = cached["gemini"]
+                if age <= guard_age:
+                    self.assertEqual(gemini["remaining_percent"], 100)
+                    self.assertEqual(gemini["resets_at"], newer_gemini_reset)
+                    self.assertEqual(
+                        cached["pool_fetched_at"],
+                        {"gemini": now, "third_party": now + age},
+                    )
+                else:
+                    self.assertEqual(gemini["remaining_percent"], 80)
+                    self.assertEqual(gemini["resets_at"], older_gemini_reset)
+                    self.assertNotIn("pool_fetched_at", cached)
+                self.assertEqual(cached["bucket_resets"]["gemini-weekly"], gemini["resets_at"])
+
+    def test_preserved_reset_metadata_ages_even_without_cached_windows(self) -> None:
+        now = 1_795_341_005
+        old_fetch = now - collector.STALE_GUARD_MAX_AGE_SECS
+        self._seed(
+            {
+                "bucket_resets": {"gemini-weekly": now + 7 * 86_400},
+                "fetched_at": old_fetch,
+            }
+        )
+        quota = {
+            "gemini-weekly": _bucket(0.8, reset_in_secs=6 * 86_400),
+            "3p-weekly": _bucket(0.6, reset_in_secs=5 * 86_400),
+        }
+        self._run_quota_at(now, quota)
+        cached = json.loads(self.cache.read_text())
+        self.assertNotIn("gemini", cached)
+        self.assertEqual(
+            cached["pool_fetched_at"], {"gemini": old_fetch, "third_party": now}
+        )
+
+        self._run_quota_at(now + 1, quota)
+        cached = json.loads(self.cache.read_text())
+        self.assertEqual(cached["gemini"]["remaining_percent"], 80)
+        self.assertNotIn("pool_fetched_at", cached)
+
+    def test_omitted_pool_keeps_its_timestamp_across_writes(self) -> None:
+        now = 1_795_341_005
+        weekly_reset = _iso(now + 6 * 86_400)
+        self._run_quota_at(
+            now,
+            {
+                "gemini-weekly": _bucket(0.9, reset_time=weekly_reset),
+                "3p-weekly": _bucket(0.6, reset_time=weekly_reset),
+            },
+        )
+        initial = json.loads(self.cache.read_text())
+        gemini_only = {"gemini-weekly": _bucket(0.8, reset_time=weekly_reset)}
+        for age in (60, 120):
+            with self.subTest(age=age):
+                self._run_quota_at(now + age, gemini_only)
+                cached = json.loads(self.cache.read_text())
+                self.assertEqual(cached["fetched_at"], now + age)
+                self.assertEqual(cached["third_party"], initial["third_party"])
+                self.assertEqual(cached["bucket_resets"], initial["bucket_resets"])
+                self.assertEqual(
+                    cached["pool_fetched_at"],
+                    {"gemini": now + age, "third_party": now},
+                )
+
+    def test_malformed_pool_timestamps_fall_back_to_legacy_guard_age(self) -> None:
+        now = 1_795_341_005
+        weekly_reset = now + 7 * 86_400
+        initial = {
+            "gemini": _cached_window(1, 99, weekly_reset, 604_800),
+            "fetched_at": now - 600,
+        }
+        invalid_epochs = (False, 0, -1, "123", float("nan"), float("inf"), 1e300, 10**400)
+        malformed = [None, [], "invalid", {}, *({"gemini": ts} for ts in invalid_epochs)]
+        quota = {"gemini-weekly": _bucket(0.4, reset_in_secs=6 * 86_400)}
+        for index, metadata in enumerate(malformed):
+            with self.subTest(case=index):
+                self._seed({**initial, "pool_fetched_at": metadata})
+                before = self.cache.read_text()
+                self._run_quota_at(now, quota)
+                self.assertEqual(self.cache.read_text(), before)
 
     def test_guard_expires_after_half_an_hour(self) -> None:
         now = int(time.time())
