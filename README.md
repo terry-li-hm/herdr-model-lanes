@@ -280,7 +280,7 @@ means the window is missing, stale, expired, or has no reset time. `surplus`
 means a window longer than 48 hours resets within the next 48 hours and has
 a positive remaining quota share at least twice its remaining time share.
 Outside that surplus case, the Antigravity Gemini weekly window uses a flat
-25% reserve floor: below 25% remaining is `conserve`, and 25% or more is
+20% reserve floor: 20% remaining or below is `conserve`, and above 20% is
 `on_pace` regardless of pace. Other windows, including the Gemini five-hour
 fallback and the Antigravity Claude/GPT pool, are `conserve` below 20%
 remaining or when more than 5% behind pace; this tolerance absorbs rounded

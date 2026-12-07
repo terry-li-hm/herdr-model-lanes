@@ -158,7 +158,7 @@ ROUTE_WINDOW_SECONDS = 604_800
 SURPLUS_HEALTH = 2.0
 SURPLUS_RESET_WINDOW_SECS = 48 * 3_600
 PLANNING_HEALTH_FLOOR = 0.95
-ANTIGRAVITY_WEEKLY_RESERVE_FLOOR = 25
+ANTIGRAVITY_WEEKLY_RESERVE_FLOOR = 20
 LANE_EXECUTABLES = {
     "claude": "claude",
     "pi": "pi",
@@ -3180,7 +3180,7 @@ def usage_plan_state(row: UsageRow, now: int) -> str:
     ):
         return "surplus"
     if row.name == "antigravity" and window.window_seconds > SURPLUS_RESET_WINDOW_SECS:
-        return "conserve" if remaining < ANTIGRAVITY_WEEKLY_RESERVE_FLOOR else "on_pace"
+        return "conserve" if remaining <= ANTIGRAVITY_WEEKLY_RESERVE_FLOOR else "on_pace"
     if remaining < 20 or health is None or health < PLANNING_HEALTH_FLOOR:
         return "conserve"
     return "on_pace"

@@ -613,11 +613,11 @@ class UsageCommandTests(HermeticUsageTests):
 
     def test_plan_state_antigravity_weekly_reserve_floor(self) -> None:
         cases = (
-            ("behind linear pace", window(33, 67, int(5.84 * 86_400)), "on_pace"),
-            ("at reserve floor", window(75, 25, 4 * 86_400), "on_pace"),
-            ("below reserve floor", window(76, 24, 4 * 86_400), "conserve"),
-            ("below reserve but ahead of pace", window(76, 24, 24 * 3_600), "conserve"),
-            ("surplus takes precedence", window(80, 20, 12 * 3_600), "surplus"),
+            ("21% behind linear pace", window(79, 21, 4 * 86_400), "on_pace"),
+            ("20% at reserve floor", window(80, 20, 4 * 86_400), "conserve"),
+            ("19% below reserve floor", window(81, 19, 4 * 86_400), "conserve"),
+            ("24% ahead of pace", window(76, 24, 24 * 3_600), "on_pace"),
+            ("20% surplus takes precedence", window(80, 20, 12 * 3_600), "surplus"),
         )
         for label, quota_window, expected in cases:
             with self.subTest(label=label):
