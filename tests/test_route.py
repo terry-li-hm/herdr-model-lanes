@@ -729,21 +729,26 @@ class AntigravityTests(unittest.TestCase):
         self.assertFalse(any("agy:" in line for line in lines))
 
     @mock.patch("herdr_model_lanes.query_antigravity")
-    def test_antigravity_refreshes_on_thirty_minute_cadence(
+    def test_antigravity_refreshes_on_five_minute_cadence(
         self, query_antigravity: mock.Mock
     ) -> None:
-        cached = quota.AntigravityUsage(window(100, WEEK), NOW - 1_000)
-        query_antigravity.return_value = quota.AntigravityUsage(window(90, WEEK), NOW)
+        self.assertEqual(quota.ANTIGRAVITY_REFRESH_INTERVAL_SECS, 300)
+        cached = quota.AntigravityUsage(window(100, WEEK), NOW - 300)
+        fresh = quota.AntigravityUsage(window(90, WEEK), NOW)
+        query_antigravity.return_value = fresh
 
         with tempfile.TemporaryDirectory() as directory:
             path = Path(directory) / quota.ANTIGRAVITY_CACHE_FILENAME
             quota.save_antigravity_cache(path, cached)
-            within = quota._refresh_antigravity(False, path, NOW - 1_000 + 1_500, None)
-            outside = quota._refresh_antigravity(False, path, NOW - 1_000 + 1_801, None)
 
-        self.assertEqual(within[0], cached)
-        self.assertEqual(outside[0].gemini.remaining_percent, 90)
-        query_antigravity.assert_called_once()
+            at_299 = quota._refresh_antigravity(False, path, NOW - 1, None)
+            self.assertEqual(at_299, (cached, False, None))
+            query_antigravity.assert_not_called()
+
+            at_300 = quota._refresh_antigravity(False, path, NOW, None)
+            self.assertEqual(at_300, (fresh, False, None))
+            query_antigravity.assert_called_once_with(now=NOW, antigravity_command=None)
+            self.assertEqual(quota.load_antigravity_cache(path), fresh)
 
     @mock.patch("herdr_model_lanes.publish_to_focused_workspace")
     @mock.patch("herdr_model_lanes.query_codex")

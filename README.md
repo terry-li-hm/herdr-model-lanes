@@ -109,10 +109,11 @@ in argv constructed by this plugin, logs, caches, or errors. Self-signed TLS
 is accepted only for that loopback host. That local read is the fallback:
 the helper first runs `~/.local/bin/agy usage --json`, as the paragraph below
 sets out, and never starts the desktop app. If both reads fail, Antigravity
-displays as `Ag n/a`. The `Ag` segment uses the same `!`/`!!`/`~` rules and 30-minute
-cadence as Grok, and the router uses the tightest Gemini bucket (weekly, or
-five-hour when that is more constrained). Claude/GPT buckets on the same
-plan are not the routing window because a default `agy` session spends Gemini.
+displays as `Ag n/a`. The `Ag` segment uses the same `!`/`!!`/`~` rules and
+refreshes every five minutes, like Codex, GLM, and Kimi, because the router
+uses the tightest Gemini bucket (weekly, or five-hour when that is more
+constrained). Claude/GPT buckets on the same plan are not the routing window
+because a default `agy` session spends Gemini.
 
 The helper asks `~/.local/bin/agy usage --json` first and falls back to an already-running local server only when that CLI read fails.
 

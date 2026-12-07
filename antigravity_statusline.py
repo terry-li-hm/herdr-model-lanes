@@ -1,32 +1,11 @@
-"""Antigravity CLI status-line quota collector (experimental).
+"""Antigravity CLI local status-line renderer.
 
 The Antigravity CLI (``agy``) invokes the configured ``statusLine`` command
-for every render and pipes one JSON document over stdin. This collector
-reads at most 1 MiB of that document, normalizes the ``quota`` bucket map
-(the CLI reports remaining fractions per bucket, e.g. ``gemini-5h`` and
-``gemini-weekly``), and persists the tightest Gemini window — normalized
-used/remaining percentages and reset epoch — plus, when the payload reports
-third-party (``3p``, Claude/GPT) buckets, the tightest of those, into the
-plugin state directory as ``antigravity-quota.json``, the cache
-``herdr_model_lanes.load_antigravity_cache`` reads; local rendering still
-uses session data. Every other input field — ``session_id``,
-``model``, ``workspace``/``cwd``, transcript paths — is used only to
-render a status line. The rendered line is cached per
-agent process for the render window under ``render-cache``; nothing else
-is persisted. The transcript file is never read; only its modification
-time is checked.
-
-The CLI re-renders the status line on a timer, and a timer run in an idle
-session carries the buckets from that session's last API response, however
-old. The cache is therefore written only while the session reports a
-non-idle ``agent_state`` or its transcript has changed within the last
-minute, so an idle session can neither overwrite a busier session's newer
-reading nor stamp an old one as fresh. A session whose transcript file does
-not exist yet (startup launch) still counts as writable.
-
-A current session replaces the cache with its reported windows. Expired
-windows are ignored beyond a minute of clock skew, and untouched buckets
-are stored without a reset epoch.
+and pipes one JSON document over stdin. This renderer reads at most 1 MiB
+of status-line JSON and normalizes its ``quota`` buckets only for local
+display. It never writes ``antigravity-quota.json`` or accesses transcript
+files. The wrapper can cache the rendered line per agent process under
+``render-cache``.
 
 The rendered line reads, left to right: model and reasoning effort, context
 depth in tokens, the active pool's 5h and weekly windows, a one-number
@@ -69,8 +48,6 @@ import time
 from datetime import UTC, datetime
 from pathlib import Path
 
-PLUGIN_ID_PATH = "herdr/plugins/terry.herdr-model-lanes"
-CACHE_FILENAME = "antigravity-quota.json"
 GEMINI_FIVE_HOUR_ID = "gemini-5h"
 GEMINI_WEEKLY_ID = "gemini-weekly"
 THIRD_PARTY_FIVE_HOUR_ID = "3p-5h"
@@ -78,12 +55,6 @@ THIRD_PARTY_WEEKLY_ID = "3p-weekly"
 _UNSET_RESET = "1970-01-01T00:00:00Z"
 FIVE_HOUR_WINDOW_SECONDS = 5 * 3600
 WEEKLY_WINDOW_SECONDS = 7 * 86400
-POOLS = ("gemini", "third_party")
-POOL_WINDOW_LENGTHS = {
-    "": None,  # The tightest bucket regardless of duration.
-    "_weekly": WEEKLY_WINDOW_SECONDS,
-    "_session": FIVE_HOUR_WINDOW_SECONDS,
-}
 MAX_INPUT_BYTES = 1 << 20
 DOWNSTREAM_TIMEOUT_SECS = 1
 MAX_RESET_AHEAD_SECS = 365 * 24 * 60 * 60
@@ -103,10 +74,6 @@ QUOTA_HIGH_PERCENT = 90
 # flag, kept however narrow the terminal is.
 COSTLY_EFFORT_LEVELS = frozenset({"xhigh", "max"})
 EFFORT_TOKENS = frozenset({"low", "medium", "high", "xhigh", "max"})
-# A session whose transcript has been quiet for longer than this is idle,
-# and the buckets in its payload are as old as that quiet period.
-ACTIVE_TRANSCRIPT_SECS = 60
-IDLE_AGENT_STATE = "idle"
 DEFAULT_MODEL = "Gemini"
 # The CLI indents the line by two columns and truncates two short of the
 # right edge, so the usable width is terminal_width minus this margin.
@@ -136,26 +103,6 @@ class StatuslineError(Exception):
     """Raised on collector failure; messages never echo stdin content."""
 
 
-def _base_state_path(state_dir: str | os.PathLike[str] | None = None) -> Path:
-    """Resolve the base state directory with the same precedence as ``ag``."""
-    if state_dir is not None:
-        return Path(os.fspath(state_dir))
-    base = os.environ.get("HERDR_PLUGIN_STATE_DIR") or os.environ.get(
-        "MODEL_LANES_STATE_DIR"
-    )
-    if base:
-        return Path(base)
-    xdg = os.environ.get("XDG_STATE_HOME") or os.path.join(
-        os.path.expanduser("~"), ".local", "state"
-    )
-    return Path(xdg) / PLUGIN_ID_PATH
-
-
-def statusline_cache_path(state_dir: str | os.PathLike[str] | None = None) -> Path:
-    """Resolve the antigravity quota cache path with the ``ag`` precedence."""
-    return _base_state_path(state_dir) / CACHE_FILENAME
-
-
 def _is_finite_number(value: object) -> bool:
     """True for a non-bool int/float that is neither NaN nor infinity."""
     return (
@@ -170,25 +117,6 @@ def _window_seconds_for(bucket_id: str) -> int:
     if "5h" in bucket_id.lower():
         return FIVE_HOUR_WINDOW_SECONDS
     return WEEKLY_WINDOW_SECONDS
-
-
-def _pool_for_bucket(bucket_id: str) -> str | None:
-    """The quota pool a bucket id belongs to, or None for foreign buckets.
-
-    ``gemini-5h``/``gemini-weekly`` and any ``gemini*`` id read the Gemini
-    pool; ``3p-5h``/``3p-weekly`` and any ``3p*``/``claude*`` id read the
-    third-party pool.
-    """
-    if bucket_id in (GEMINI_FIVE_HOUR_ID, GEMINI_WEEKLY_ID):
-        return "gemini"
-    if bucket_id in (THIRD_PARTY_FIVE_HOUR_ID, THIRD_PARTY_WEEKLY_ID):
-        return "third_party"
-    lowered = bucket_id.lower()
-    if lowered.startswith("gemini"):
-        return "gemini"
-    if lowered.startswith(("3p", "claude")):
-        return "third_party"
-    return None
 
 
 def _resets_at(bucket: dict, now: int) -> int | None:
@@ -214,10 +142,9 @@ def _normalize_bucket(bucket_id: str, value: object, now: int) -> dict | None:
     """Return one normalized bucket window, or None when absent or invalid.
 
     The CLI reports ``remaining_fraction``; it is rounded to the
-    ``used_percent``/``remaining_percent`` pair the Model Lanes cache
-    holds. NaN and infinity are rejected because ``json.loads`` accepts
-    them, and resets beyond a little skew in the past or more than a year
-    ahead are rejected as implausible.
+    ``used_percent``/``remaining_percent`` pair. NaN and infinity are
+    rejected because ``json.loads`` accepts them, and resets beyond a little
+    skew in the past or more than a year ahead are rejected as implausible.
     """
     if not isinstance(value, dict):
         return None
@@ -260,113 +187,6 @@ def parse_quota_document(document: object, now: int) -> dict[str, dict]:
         if window is not None:
             windows[bucket_id] = window
     return windows
-
-
-def _tightest_pool_window(
-    windows: dict[str, dict], pool: str, seconds: int | None = None
-) -> dict | None:
-    """Pick the smallest remaining fraction, with the longer window winning ties."""
-    candidates = (
-        window
-        for bucket_id, window in windows.items()
-        if _pool_for_bucket(bucket_id) == pool
-        and (seconds is None or window["window_seconds"] == seconds)
-    )
-    return min(
-        candidates,
-        key=lambda window: (window["remaining_fraction"], -window["window_seconds"]),
-        default=None,
-    )
-
-
-def tightest_gemini_window(windows: dict[str, dict]) -> dict | None:
-    """Pick the tightest Gemini bucket, matching the usage helper."""
-    return _tightest_pool_window(windows, "gemini")
-
-
-def tightest_third_party_window(windows: dict[str, dict]) -> dict | None:
-    """Pick the tightest third-party (Claude/GPT) bucket, when present."""
-    return _tightest_pool_window(windows, "third_party")
-
-
-def save_cache(
-    path: Path,
-    fetched_at: int,
-    window: dict | None,
-    third_party: dict | None = None,
-    *,
-    gemini_weekly: dict | None = None,
-    gemini_session: dict | None = None,
-    third_party_weekly: dict | None = None,
-    third_party_session: dict | None = None,
-) -> None:
-    """Atomically persist the normalized windows with mode 0600.
-
-    The Gemini window keeps the exact ``"gemini"`` schema it always had,
-    and a third-party window, when known, is stored beside it under
-    ``"third_party"`` with the same four keys as the optional weekly and
-    session windows. Callers that pass only a Gemini window keep writing
-    the legacy two-key payload.
-    """
-    payload: dict[str, dict | int] = {}
-    for key, entry in (
-        ("gemini", window),
-        ("third_party", third_party),
-        ("gemini_weekly", gemini_weekly),
-        ("gemini_session", gemini_session),
-        ("third_party_weekly", third_party_weekly),
-        ("third_party_session", third_party_session),
-    ):
-        if entry is not None:
-            payload[key] = {
-                "used_percent": entry["used_percent"],
-                "remaining_percent": entry["remaining_percent"],
-                "resets_at": entry["resets_at"],
-                "window_seconds": entry["window_seconds"],
-            }
-    payload["fetched_at"] = fetched_at
-    encoded = json.dumps(payload).encode("utf-8")
-    directory = path.parent
-    directory.mkdir(parents=True, mode=0o700, exist_ok=True)
-    fd, temp_name = tempfile.mkstemp(
-        dir=str(directory), prefix=f".{path.name}.", suffix=".tmp"
-    )
-    try:
-        os.chmod(temp_name, 0o600)
-        with os.fdopen(fd, "wb") as handle:
-            handle.write(encoded)
-            handle.flush()
-            os.fsync(handle.fileno())
-        os.replace(temp_name, path)
-    except BaseException:
-        try:
-            os.unlink(temp_name)
-        except OSError:
-            pass
-        raise
-
-
-def session_is_current(document: object, now: int) -> bool:
-    """False when an idle session's buckets may be stale.
-
-    The CLI re-renders on a timer; a session reporting ``idle`` whose
-    transcript has been quiet for over a minute carries windows from its
-    last response, however old. A payload with no transcript path, a
-    transcript that does not exist yet (startup launch), a recently
-    touched transcript or a non-idle state counts as current.
-    """
-    if not isinstance(document, dict):
-        return True
-    if document.get("agent_state") != IDLE_AGENT_STATE:
-        return True
-    transcript = document.get("transcript_path")
-    if not isinstance(transcript, str) or not transcript:
-        return True
-    try:
-        modified = os.stat(transcript).st_mtime
-    except OSError:
-        return True
-    return now - modified <= ACTIVE_TRANSCRIPT_SECS
 
 
 def _countdown(resets_at: int, now: int) -> str:
@@ -782,7 +602,7 @@ def read_stdin_bounded(stream: object) -> bytes:
 
 
 def main(argv: list[str] | None = None) -> int:
-    """Collect, optionally forward, and render; never leak a traceback."""
+    """Render or forward the status-line payload; never leak a traceback."""
     if argv is None:
         argv = sys.argv[1:]
     separator = argv.index("--") if "--" in argv else len(argv)
@@ -801,30 +621,6 @@ def main(argv: list[str] | None = None) -> int:
         except (ValueError, UnicodeDecodeError) as exc:
             raise StatuslineError("status-line input is not valid JSON") from exc
         windows = parse_quota_document(document, now)
-        incoming_windows = {
-            f"{pool}{suffix}": _tightest_pool_window(windows, pool, seconds)
-            for pool in POOLS
-            for suffix, seconds in POOL_WINDOW_LENGTHS.items()
-        }
-        if any(incoming_windows.values()) and session_is_current(document, now):
-            try:
-                save_cache(
-                    statusline_cache_path(),
-                    now,
-                    incoming_windows["gemini"],
-                    third_party=incoming_windows["third_party"],
-                    gemini_weekly=incoming_windows["gemini_weekly"],
-                    gemini_session=incoming_windows["gemini_session"],
-                    third_party_weekly=incoming_windows["third_party_weekly"],
-                    third_party_session=incoming_windows["third_party_session"],
-                )
-            except OSError:
-                # A cache write failure must never suppress an existing
-                # status line; warn once and keep displaying.
-                print(
-                    "antigravity statusline warning: cannot persist cache",
-                    file=sys.stderr,
-                )
         if downstream and run_downstream(downstream, stdin_bytes):
             return 0
         line = render_status_line(document, windows, now)

@@ -1,8 +1,7 @@
 #!/bin/bash
 # antigravity-statusline: statusLine feed for the Antigravity CLI (agy).
 # Usage: antigravity-statusline [-- downstream-command args...]
-# Reads at most 1 MiB of status-line JSON on stdin, caches the normalized
-# Gemini quota window for the Model Lanes plugin, and prints a concise
+# Reads at most 1 MiB of status-line JSON on stdin and renders a concise
 # status line (or forwards stdin to the downstream command after "--").
 
 set -eu

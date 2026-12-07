@@ -1,12 +1,10 @@
-"""Tests for the Antigravity CLI status-line quota collector."""
+"""Tests for the Antigravity CLI local status-line renderer."""
 
 import io
 import json
 import os
-import stat
 import sys
 import tempfile
-import time
 import unittest
 from datetime import UTC, datetime
 from pathlib import Path
@@ -91,6 +89,7 @@ def _live_quota() -> dict:
     return {
         "gemini-5h": _bucket(0.99),
         "gemini-weekly": _bucket(0.86, reset_in_secs=514_800),
+        "3p-5h": _bucket(0.55),
         "3p-weekly": _bucket(0.78, reset_in_secs=514_800),
     }
 
@@ -126,61 +125,6 @@ class _Stdio:
     def stderr_text(self) -> str:
         self.err.flush()
         return self.err.buffer.getvalue().decode("utf-8")
-
-
-class StatePathPrecedenceTests(unittest.TestCase):
-    def _env(self, **overrides: str | None) -> dict[str, str]:
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if key
-            not in ("HERDR_PLUGIN_STATE_DIR", "MODEL_LANES_STATE_DIR", "XDG_STATE_HOME")
-        }
-        env.update({k: v for k, v in overrides.items() if v is not None})
-        return env
-
-    def test_herdr_plugin_state_dir_wins(self) -> None:
-        with mock.patch.dict(
-            os.environ,
-            self._env(
-                HERDR_PLUGIN_STATE_DIR="/state/a",
-                MODEL_LANES_STATE_DIR="/state/b",
-                XDG_STATE_HOME="/state/c",
-            ),
-        ):
-            self.assertEqual(
-                collector.statusline_cache_path(),
-                Path("/state/a/antigravity-quota.json"),
-            )
-
-    def test_model_lanes_state_dir_then_xdg_then_local(self) -> None:
-        with mock.patch.dict(
-            os.environ,
-            self._env(MODEL_LANES_STATE_DIR="/state/b", XDG_STATE_HOME="/state/c"),
-        ):
-            self.assertEqual(
-                collector.statusline_cache_path(),
-                Path("/state/b/antigravity-quota.json"),
-            )
-        with mock.patch.dict(os.environ, self._env(XDG_STATE_HOME="/state/c")):
-            self.assertEqual(
-                collector.statusline_cache_path(),
-                Path(
-                    "/state/c/herdr/plugins/terry.herdr-model-lanes/"
-                    "antigravity-quota.json"
-                ),
-            )
-        with mock.patch.dict(os.environ, self._env()):
-            self.assertEqual(
-                collector.statusline_cache_path(),
-                Path(
-                    os.path.join(
-                        os.path.expanduser("~"),
-                        ".local/state/herdr/plugins/terry.herdr-model-lanes",
-                        "antigravity-quota.json",
-                    )
-                ),
-            )
 
 
 class QuotaNormalizationTests(unittest.TestCase):
@@ -298,191 +242,6 @@ class QuotaNormalizationTests(unittest.TestCase):
             collector.parse_quota_document(["nope"], self.NOW)
 
 
-class TightestGeminiTests(unittest.TestCase):
-    NOW = 1_795_341_005
-
-    def _tightest(self, quota: dict) -> dict | None:
-        return collector.tightest_gemini_window(
-            collector.parse_quota_document({"quota": quota}, self.NOW)
-        )
-
-    def test_picks_the_smallest_remaining_gemini_bucket(self) -> None:
-        window = self._tightest(
-            {
-                "gemini-5h": _bucket(0.80),
-                "gemini-weekly": _bucket(0.42, reset_in_secs=514_800),
-            }
-        )
-
-        self.assertIsNotNone(window)
-        self.assertEqual(window["remaining_percent"], 42)
-        self.assertEqual(window["window_seconds"], collector.WEEKLY_WINDOW_SECONDS)
-
-    def test_breaks_ties_toward_the_longer_window(self) -> None:
-        window = self._tightest(
-            {
-                "gemini-5h": _bucket(0.5),
-                "gemini-weekly": _bucket(0.5, reset_in_secs=514_800),
-            }
-        )
-
-        self.assertEqual(window["window_seconds"], collector.WEEKLY_WINDOW_SECONDS)
-
-    def test_considers_any_gemini_prefixed_bucket(self) -> None:
-        window = self._tightest(
-            {
-                "gemini-5h": _bucket(0.9),
-                "gemini-pro-monthly": _bucket(0.2, reset_in_secs=514_800),
-            }
-        )
-
-        self.assertEqual(window["remaining_percent"], 20)
-        self.assertEqual(window["window_seconds"], collector.WEEKLY_WINDOW_SECONDS)
-
-    def test_ignores_third_party_buckets(self) -> None:
-        window = self._tightest(
-            {
-                "3p-5h": _bucket(0.01),
-                "3p-weekly": _bucket(0.01, reset_in_secs=514_800),
-                "gemini-weekly": _bucket(0.9, reset_in_secs=514_800),
-            }
-        )
-
-        self.assertEqual(window["remaining_percent"], 90)
-
-    def test_no_gemini_bucket_yields_none(self) -> None:
-        self.assertIsNone(self._tightest({"3p-weekly": _bucket(0.5)}))
-        self.assertIsNone(self._tightest({}))
-
-
-class TightestThirdPartyTests(unittest.TestCase):
-    NOW = 1_795_341_005
-
-    def _tightest(self, quota: dict) -> dict | None:
-        return collector.tightest_third_party_window(
-            collector.parse_quota_document({"quota": quota}, self.NOW)
-        )
-
-    def test_picks_the_smallest_remaining_third_party_bucket(self) -> None:
-        window = self._tightest(
-            {
-                "3p-5h": _bucket(0.30),
-                "3p-weekly": _bucket(0.75, reset_in_secs=514_800),
-            }
-        )
-
-        self.assertIsNotNone(window)
-        self.assertEqual(window["used_percent"], 70)
-        self.assertEqual(window["remaining_percent"], 30)
-        self.assertEqual(window["window_seconds"], collector.FIVE_HOUR_WINDOW_SECONDS)
-
-    def test_breaks_ties_toward_the_longer_window(self) -> None:
-        window = self._tightest(
-            {
-                "3p-5h": _bucket(0.5),
-                "3p-weekly": _bucket(0.5, reset_in_secs=514_800),
-            }
-        )
-
-        self.assertEqual(window["window_seconds"], collector.WEEKLY_WINDOW_SECONDS)
-
-    def test_considers_any_3p_or_claude_prefixed_bucket(self) -> None:
-        window = self._tightest(
-            {
-                "3p-5h": _bucket(0.9),
-                "claude-weekly": _bucket(0.2, reset_in_secs=514_800),
-            }
-        )
-
-        self.assertEqual(window["used_percent"], 80)
-        self.assertEqual(window["remaining_percent"], 20)
-        self.assertEqual(window["window_seconds"], collector.WEEKLY_WINDOW_SECONDS)
-
-    def test_ignores_gemini_buckets(self) -> None:
-        window = self._tightest(
-            {
-                "gemini-5h": _bucket(0.01),
-                "gemini-weekly": _bucket(0.01, reset_in_secs=514_800),
-                "3p-weekly": _bucket(0.6, reset_in_secs=514_800),
-            }
-        )
-
-        self.assertEqual(window["used_percent"], 40)
-        self.assertEqual(window["remaining_percent"], 60)
-
-    def test_no_third_party_bucket_yields_none(self) -> None:
-        self.assertIsNone(self._tightest({"gemini-weekly": _bucket(0.5)}))
-        self.assertIsNone(self._tightest({}))
-
-
-class SaveCacheTests(unittest.TestCase):
-    NOW = 1_795_341_005
-
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.path = Path(self._tmp.name) / "antigravity-quota.json"
-
-    @staticmethod
-    def _window(used: int, remaining: int, window_seconds: int) -> dict:
-        return {
-            "remaining_fraction": remaining / 100,
-            "used_percent": used,
-            "remaining_percent": remaining,
-            "resets_at": 1_795_392_484,
-            "window_seconds": window_seconds,
-        }
-
-    def test_legacy_three_arguments_write_gemini_only(self) -> None:
-        gemini = self._window(14, 86, 604_800)
-
-        collector.save_cache(self.path, self.NOW, gemini)
-
-        cached = json.loads(self.path.read_text())
-        self.assertEqual(set(cached), {"gemini", "fetched_at"})
-        self.assertEqual(
-            set(cached["gemini"]),
-            {"used_percent", "remaining_percent", "resets_at", "window_seconds"},
-        )
-        self.assertEqual(cached["gemini"]["used_percent"], 14)
-        self.assertEqual(cached["gemini"]["remaining_percent"], 86)
-        self.assertEqual(cached["gemini"]["window_seconds"], 604_800)
-        self.assertEqual(cached["fetched_at"], self.NOW)
-        self.assertEqual(stat.S_IMODE(self.path.stat().st_mode), 0o600)
-
-    def test_writes_both_gemini_and_third_party(self) -> None:
-        gemini = self._window(14, 86, 604_800)
-        third_party = self._window(22, 78, 18_000)
-
-        collector.save_cache(self.path, self.NOW, gemini, third_party=third_party)
-
-        cached = json.loads(self.path.read_text())
-        self.assertEqual(set(cached), {"gemini", "third_party", "fetched_at"})
-        for key in ("gemini", "third_party"):
-            self.assertEqual(
-                set(cached[key]),
-                {"used_percent", "remaining_percent", "resets_at", "window_seconds"},
-            )
-        self.assertEqual(cached["third_party"]["used_percent"], 22)
-        self.assertEqual(cached["third_party"]["remaining_percent"], 78)
-        self.assertEqual(cached["third_party"]["window_seconds"], 18_000)
-        self.assertEqual(cached["third_party"]["resets_at"], 1_795_392_484)
-        self.assertEqual(cached["fetched_at"], self.NOW)
-        leftovers = [
-            p.name for p in self.path.parent.iterdir() if p.name != self.path.name
-        ]
-        self.assertEqual(leftovers, [])
-
-    def test_third_party_only_omits_the_gemini_key(self) -> None:
-        third_party = self._window(22, 78, 604_800)
-
-        collector.save_cache(self.path, self.NOW, None, third_party=third_party)
-
-        cached = json.loads(self.path.read_text())
-        self.assertEqual(set(cached), {"third_party", "fetched_at"})
-        self.assertEqual(cached["third_party"]["remaining_percent"], 78)
-
-
 class CollectorMainTests(unittest.TestCase):
     NOW = 1_795_341_005
 
@@ -491,17 +250,19 @@ class CollectorMainTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.state = Path(self._tmp.name)
         self.cache = self.state / "antigravity-quota.json"
-        env = {
-            key: value
-            for key, value in os.environ.items()
-            if key
-            not in ("HERDR_PLUGIN_STATE_DIR", "MODEL_LANES_STATE_DIR", "XDG_STATE_HOME")
-        }
-        env["HERDR_PLUGIN_STATE_DIR"] = str(self.state)
-        self._env = env
-        patcher = mock.patch.dict(os.environ, env)
+        patcher = mock.patch.dict(os.environ, {"HERDR_PLUGIN_STATE_DIR": str(self.state)})
         patcher.start()
         self.addCleanup(patcher.stop)
+        os.environ.pop("MODEL_LANES_RENDER_CACHE", None)
+
+    def _seed_quota_cache(self) -> bytes:
+        prior = {
+            "gemini": _cached_window(44, 56, self.NOW + 5 * 86_400, 604_800),
+            "fetched_at": self.NOW - 120,
+        }
+        content = (json.dumps(prior, indent=2) + "\n").encode()
+        self.cache.write_bytes(content)
+        return content
 
     def _run(self, stdin_bytes: bytes, argv: list[str] | None = None) -> tuple:
         with _Stdio(stdin_bytes) as stdio:
@@ -510,164 +271,28 @@ class CollectorMainTests(unittest.TestCase):
             errors = stdio.stderr_text
         return rc, output, errors
 
-    def test_persists_the_tightest_gemini_window_atomically_and_privately(self) -> None:
-        rc, output, _ = self._run(json.dumps(_payload(_live_quota())).encode())
+    def test_working_session_renders_full_line_without_writing_files(self) -> None:
+        payload = _payload(_live_quota(), subagents=[{"status": "running"}])
+        rc, output, errors = self._run(json.dumps(payload).encode())
 
         self.assertEqual(rc, 0)
-        self.assertIn("Neon 4 xhigh", output)
+        self.assertEqual(errors, "")
+        self.assertEqual(
+            output,
+            "Neon 4 xhigh | ctx 61K | 5h 1% (4h54m) | 7d 14% (5d23h)"
+            " | 3p 22% | 1t 1sub\n",
+        )
+        self.assertEqual(list(self.state.iterdir()), [])
+
+    def test_working_session_with_new_quota_keeps_prior_cache_byte_for_byte(self) -> None:
+        before = self._seed_quota_cache()
+        with mock.patch.object(collector.time, "time", return_value=self.NOW):
+            rc, output, errors = self._run(json.dumps(_payload(_live_quota())).encode())
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(errors, "")
         self.assertIn("7d 14%", output)
-        self.assertIn("3p 22%", output)
-        self.assertTrue(self.cache.exists())
-        mode = stat.S_IMODE(self.cache.stat().st_mode)
-        self.assertEqual(mode, 0o600)
-        cached = json.loads(self.cache.read_text())
-        self.assertEqual(
-            set(cached),
-            {
-                "gemini", "gemini_weekly", "gemini_session", "third_party",
-                "third_party_weekly", "fetched_at",
-            },
-        )
-        self.assertEqual(
-            set(cached["gemini"]),
-            {"used_percent", "remaining_percent", "resets_at", "window_seconds"},
-        )
-        self.assertEqual(cached["gemini"]["used_percent"], 14)
-        self.assertEqual(cached["gemini"]["remaining_percent"], 86)
-        self.assertEqual(cached["gemini"]["window_seconds"], 604_800)
-        self.assertEqual(cached["gemini"]["resets_at"], cached["fetched_at"] + 514_800)
-        self.assertEqual(
-            set(cached["third_party"]),
-            {"used_percent", "remaining_percent", "resets_at", "window_seconds"},
-        )
-        self.assertEqual(cached["third_party"]["used_percent"], 22)
-        self.assertEqual(cached["third_party"]["remaining_percent"], 78)
-        self.assertEqual(cached["third_party"]["window_seconds"], 604_800)
-        self.assertEqual(
-            cached["third_party"]["resets_at"], cached["fetched_at"] + 514_800
-        )
-        leftovers = [p.name for p in self.state.iterdir() if p.name != self.cache.name]
-        self.assertEqual(leftovers, [])
-
-    def test_cache_round_trips_through_model_lanes(self) -> None:
-        import herdr_model_lanes
-
-        self._run(json.dumps(_payload(_live_quota())).encode())
-
-        usage = herdr_model_lanes.load_antigravity_cache(self.cache)
-        self.assertIsNotNone(usage)
-        cached = json.loads(self.cache.read_text())
-        self.assertEqual(usage.gemini.used_percent, cached["gemini"]["used_percent"])
-        self.assertEqual(
-            usage.gemini.remaining_percent, cached["gemini"]["remaining_percent"]
-        )
-        self.assertEqual(usage.gemini.resets_at, cached["gemini"]["resets_at"])
-        self.assertEqual(
-            usage.gemini.window_seconds, cached["gemini"]["window_seconds"]
-        )
-        self.assertIsNotNone(usage.third_party)
-        self.assertEqual(
-            usage.third_party.used_percent, cached["third_party"]["used_percent"]
-        )
-        self.assertEqual(
-            usage.third_party.remaining_percent,
-            cached["third_party"]["remaining_percent"],
-        )
-        self.assertEqual(
-            usage.third_party.resets_at, cached["third_party"]["resets_at"]
-        )
-        self.assertEqual(
-            usage.third_party.window_seconds,
-            cached["third_party"]["window_seconds"],
-        )
-        self.assertEqual(usage.fetched_at, cached["fetched_at"])
-
-    def test_persists_both_pools_when_the_payload_reports_both(self) -> None:
-        quota = {
-            "gemini-5h": _bucket(0.99),
-            "gemini-weekly": _bucket(0.86, reset_in_secs=514_800),
-            "3p-5h": _bucket(0.55),
-            "3p-weekly": _bucket(0.78, reset_in_secs=514_800),
-        }
-
-        rc, output, _ = self._run(json.dumps(_payload(quota)).encode())
-
-        self.assertEqual(rc, 0)
-        # Rendering is unchanged: a Gemini model summarises the 3p weekly pool.
-        self.assertIn("3p 22%", output)
-        cached = json.loads(self.cache.read_text())
-        self.assertEqual(
-            set(cached),
-            {
-                "gemini", "gemini_weekly", "gemini_session", "third_party",
-                "third_party_weekly", "third_party_session", "fetched_at",
-            },
-        )
-        self.assertEqual(cached["gemini"]["remaining_percent"], 86)
-        self.assertEqual(cached["gemini"]["window_seconds"], 604_800)
-        # The tighter 3p five-hour bucket wins over the weekly one.
-        self.assertEqual(cached["third_party"]["used_percent"], 45)
-        self.assertEqual(cached["third_party"]["remaining_percent"], 55)
-        self.assertEqual(cached["third_party"]["window_seconds"], 18_000)
-        self.assertEqual(
-            cached["third_party"]["resets_at"], cached["fetched_at"] + 17_640
-        )
-
-    def test_persists_tightest_weekly_and_session_windows_per_pool(self) -> None:
-        buckets = {
-            "gemini-weekly": _bucket(0.92, reset_in_secs=514_800),
-            "gemini-alt-weekly": _bucket(0.89, reset_in_secs=510_000),
-            "gemini-5h": _bucket(0.40),
-            "gemini-alt-5h": _bucket(0.34, reset_in_secs=16_000),
-            "3p-weekly": _bucket(0.65, reset_in_secs=514_800),
-            "claude-weekly": _bucket(0.54, reset_in_secs=510_000),
-            "3p-5h": _bucket(0.60, reset_in_secs=16_000),
-            "claude-5h": _bucket(0.78),
-        }
-
-        rc, _, _ = self._run(json.dumps(_payload(buckets)).encode())
-
-        self.assertEqual(rc, 0)
-        cached = json.loads(self.cache.read_text())
-        fetched_at = cached["fetched_at"]
-        for key, remaining, delta, seconds in (
-            ("gemini_weekly", 89, 510_000, 604_800),
-            ("gemini_session", 34, 16_000, 18_000),
-            ("third_party_weekly", 54, 510_000, 604_800),
-            ("third_party_session", 60, 16_000, 18_000),
-        ):
-            self.assertEqual(
-                cached[key],
-                _cached_window(100 - remaining, remaining, fetched_at + delta, seconds),
-            )
-        self.assertEqual(cached["gemini"], cached["gemini_session"])
-        self.assertEqual(cached["third_party"], cached["third_party_weekly"])
-
-    def test_persists_third_party_only_when_no_gemini_bucket_is_reported(self) -> None:
-        quota = {"3p-weekly": _bucket(0.78, reset_in_secs=514_800)}
-
-        rc, _, _ = self._run(json.dumps(_payload(quota)).encode())
-
-        self.assertEqual(rc, 0)
-        cached = json.loads(self.cache.read_text())
-        self.assertEqual(set(cached), {"third_party", "third_party_weekly", "fetched_at"})
-        self.assertEqual(cached["third_party"]["remaining_percent"], 78)
-        self.assertEqual(cached["third_party"]["window_seconds"], 604_800)
-
-    def test_never_persists_sensitive_input_fields(self) -> None:
-        rc, _, _ = self._run(json.dumps(_payload(_live_quota())).encode())
-
-        self.assertEqual(rc, 0)
-        raw = self.cache.read_text()
-        for secret in (
-            SYNTHETIC_SESSION,
-            SYNTHETIC_TRANSCRIPT,
-            "secret-project",
-            "Gemini 4 Neon",
-            "gemini-4-neon",
-            "terminal_width",
-        ):
-            self.assertNotIn(secret, raw)
+        self.assertEqual(self.cache.read_bytes(), before)
 
     def test_oversize_input_is_refused_without_persistence(self) -> None:
         rc, _, errors = self._run(b"x" * (collector.MAX_INPUT_BYTES + 1))
@@ -694,20 +319,17 @@ class CollectorMainTests(unittest.TestCase):
         self.assertFalse(self.cache.exists())
 
     def test_absent_quota_renders_na_and_keeps_prior_cache(self) -> None:
-        rc, _, _ = self._run(json.dumps(_payload(_live_quota())).encode())
-        self.assertEqual(rc, 0)
-        before = self.cache.read_text()
+        before = self._seed_quota_cache()
 
         rc, output, _ = self._run(json.dumps(_payload()).encode())
 
         self.assertEqual(rc, 0)
         self.assertIn("5h n/a", output)
         self.assertIn("7d n/a", output)
-        self.assertEqual(self.cache.read_text(), before)
+        self.assertEqual(self.cache.read_bytes(), before)
 
     def test_invalid_buckets_never_overwrite_prior_cache(self) -> None:
-        rc, _, _ = self._run(json.dumps(_payload(_live_quota())).encode())
-        before = json.loads(self.cache.read_text())
+        before = self._seed_quota_cache()
 
         cases = [
             {"remaining_fraction": 1.5, "reset_in_seconds": 900},
@@ -728,47 +350,32 @@ class CollectorMainTests(unittest.TestCase):
                 )
                 self.assertEqual(rc, 0)
                 self.assertIn("n/a", output)
-                self.assertEqual(json.loads(self.cache.read_text()), before)
+                self.assertEqual(self.cache.read_bytes(), before)
 
     def test_downstream_receives_stdin_bytes_without_shell(self) -> None:
-        stdin_bytes = json.dumps(_payload(_live_quota())).encode()
+        stdin_bytes = json.dumps(_payload(_live_quota()), indent=2).encode() + b"\n"
         argv = [
-            "--",
             sys.executable,
             "-c",
             "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()[::-1])",
         ]
-        with mock.patch(
-            "antigravity_statusline.subprocess.run", wraps=collector.subprocess.run
-        ) as run:
-            rc, output, _ = self._run(stdin_bytes, argv)
+        for cache_exists in (False, True):
+            with self.subTest(cache_exists=cache_exists):
+                before = self._seed_quota_cache() if cache_exists else None
+                with mock.patch(
+                    "antigravity_statusline.subprocess.run", wraps=collector.subprocess.run
+                ) as run:
+                    rc, output, errors = self._run(stdin_bytes, ["--", *argv])
 
-        self.assertEqual(rc, 0)
-        self.assertEqual(output.encode("utf-8")[::-1], stdin_bytes)
-        self.assertEqual(
-            run.call_args.args[0],
-            [
-                sys.executable,
-                "-c",
-                "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()[::-1])",
-            ],
-        )
-        self.assertFalse(run.call_args.kwargs.get("shell", False))
-
-    def test_successful_downstream_still_writes_cache(self) -> None:
-        stdin_bytes = json.dumps(_payload(_live_quota())).encode()
-        argv = [
-            "--",
-            sys.executable,
-            "-c",
-            "import sys; sys.stdout.buffer.write(sys.stdin.buffer.read()[::-1])",
-        ]
-        rc, output, _ = self._run(stdin_bytes, argv)
-
-        self.assertEqual(rc, 0)
-        self.assertEqual(output.encode("utf-8")[::-1], stdin_bytes)
-        cached = json.loads(self.cache.read_text())
-        self.assertEqual(cached["gemini"]["used_percent"], 14)
+                self.assertEqual(rc, 0)
+                self.assertEqual(errors, "")
+                self.assertEqual(output.encode("utf-8")[::-1], stdin_bytes)
+                self.assertEqual(run.call_args.args[0], argv)
+                self.assertFalse(run.call_args.kwargs.get("shell", False))
+                if cache_exists:
+                    self.assertEqual(self.cache.read_bytes(), before)
+                else:
+                    self.assertFalse(self.cache.exists())
 
     def test_downstream_failure_falls_back_to_rendering(self) -> None:
         argv = ["--", sys.executable, "-c", "import sys; sys.exit(3)"]
@@ -790,169 +397,12 @@ class CollectorMainTests(unittest.TestCase):
         self.assertIn("Neon 4 xhigh", output)
         self.assertNotIn("late", output)
 
-    def test_cache_write_failure_warns_but_still_renders(self) -> None:
-        with mock.patch.object(
-            collector, "save_cache", side_effect=OSError("disk full")
-        ):
-            rc, output, errors = self._run(json.dumps(_payload(_live_quota())).encode())
-
-        self.assertEqual(rc, 0)
-        self.assertIn("cannot persist cache", errors)
-        self.assertIn("Neon 4 xhigh", output)
-        self.assertNotIn("Traceback", errors)
-        self.assertFalse(self.cache.exists())
-
-    def test_idle_session_with_quiet_transcript_renders_but_keeps_cache(self) -> None:
-        before = json.dumps({
-            "gemini": _cached_window(44, 56, self.NOW + 5 * 86_400, 604_800),
-            "fetched_at": self.NOW - 10,
-        })
-        self.cache.write_text(before)
-        transcript = self.state / "quiet.jsonl"
-        transcript.write_text("{}")
-        old = self.NOW - 120
-        os.utime(transcript, (old, old))
-        payload = _payload(
-            _live_quota(), agent_state="idle", transcript_path=str(transcript)
-        )
-        with mock.patch.object(collector.time, "time", return_value=self.NOW):
-            rc, output, _ = self._run(json.dumps(payload).encode())
-
-        self.assertEqual(rc, 0)
-        self.assertIn("7d 14%", output)
-        self.assertEqual(self.cache.read_text(), before)
-
-    def test_idle_session_with_recent_transcript_still_writes(self) -> None:
-        with tempfile.TemporaryDirectory() as active:
-            transcript = Path(active) / "secret.jsonl"
-            transcript.write_text("{}")
-            payload = _payload(
-                _live_quota(), agent_state="idle", transcript_path=str(transcript)
-            )
-            rc, _, _ = self._run(json.dumps(payload).encode())
-
-        self.assertEqual(rc, 0)
-        self.assertTrue(self.cache.exists())
-
-    def test_working_session_with_quiet_transcript_still_writes(self) -> None:
-        with tempfile.TemporaryDirectory() as quiet:
-            transcript = Path(quiet) / "secret.jsonl"
-            transcript.write_text("{}")
-            old = time.time() - 300
-            os.utime(transcript, (old, old))
-            payload = _payload(
-                _live_quota(), agent_state="working", transcript_path=str(transcript)
-            )
-            rc, _, _ = self._run(json.dumps(payload).encode())
-
-        self.assertEqual(rc, 0)
-        self.assertTrue(self.cache.exists())
-
-    def test_missing_transcript_still_writes(self) -> None:
-        payload = _payload(
-            _live_quota(),
-            agent_state="idle",
-            transcript_path="/nonexistent/launch.jsonl",
-        )
-        rc, _, _ = self._run(json.dumps(payload).encode())
-
-        self.assertEqual(rc, 0)
-        self.assertTrue(self.cache.exists())
-
     def test_arguments_before_separator_are_a_usage_error(self) -> None:
         rc, _, errors = self._run(b"{}", ["stray", "--"])
 
         self.assertEqual(rc, 2)
         self.assertIn("usage:", errors)
         self.assertFalse(self.cache.exists())
-
-    def test_active_session_immediately_replaces_phantom_weekly_cache(self) -> None:
-        now = self.NOW
-        phantom_reset = now + 7 * 86_400
-        phantom = _cached_window(0, 100, phantom_reset, 604_800)
-        weekly_reset = now + 5 * 86_400
-        session_reset = now + 3_600
-        third_reset = now + 4 * 86_400
-        third_weekly = _cached_window(43, 57, third_reset, 604_800)
-        self.cache.write_text(json.dumps({
-            "gemini": phantom,
-            "gemini_weekly": phantom,
-            "third_party": third_weekly,
-            "third_party_weekly": third_weekly,
-            "fetched_at": now - 5,
-            "bucket_resets": {"gemini-weekly": phantom_reset, "3p-weekly": third_reset},
-            "pool_fetched_at": {"gemini": now - 5, "third_party": now - 5},
-        }))
-        quota = {
-            "gemini-weekly": _bucket(0.56, reset_time=_iso(weekly_reset)),
-            "gemini-5h": _bucket(0.83, reset_time=_iso(session_reset)),
-            "3p-weekly": _bucket(0.57, reset_time=_iso(third_reset)),
-            "3p-5h": _bucket(1, reset_time="1970-01-01T00:00:00Z"),
-        }
-
-        with mock.patch.object(collector.time, "time", return_value=now):
-            rc, _, errors = self._run(json.dumps(_payload(quota)).encode())
-
-        self.assertEqual(rc, 0, errors)
-        weekly = _cached_window(44, 56, weekly_reset, 604_800)
-        self.assertEqual(json.loads(self.cache.read_text()), {
-            "gemini": weekly,
-            "gemini_weekly": weekly,
-            "gemini_session": _cached_window(17, 83, session_reset, 18_000),
-            "third_party": third_weekly,
-            "third_party_weekly": third_weekly,
-            "third_party_session": _cached_window(0, 100, None, 18_000),
-            "fetched_at": now,
-        })
-
-    def test_untouched_pool_replaces_stale_cached_windows(self) -> None:
-        now = self.NOW
-        weekly = _cached_window(34, 66, now + 6 * 86_400, 604_800)
-        session = _cached_window(95, 5, now + 3_600, 18_000)
-        before = json.dumps({
-            "third_party": session,
-            "third_party_weekly": weekly,
-            "third_party_session": session,
-            "fetched_at": now - 10,
-        })
-        untouched = _bucket(1, reset_time="1970-01-01T00:00:00Z")
-        for reports_session in (False, True):
-            with self.subTest(reports_session=reports_session):
-                self.cache.write_text(before)
-                quota = {"3p-weekly": untouched}
-                if reports_session:
-                    quota["3p-5h"] = untouched
-
-                with mock.patch.object(collector.time, "time", return_value=now):
-                    rc, _, errors = self._run(json.dumps(_payload(quota)).encode())
-
-                self.assertEqual(rc, 0, errors)
-                cached = json.loads(self.cache.read_text())
-                self.assertEqual(cached["fetched_at"], now)
-                self.assertEqual(cached["third_party"], _cached_window(0, 100, None, 604_800))
-                self.assertEqual(cached["third_party_weekly"], cached["third_party"])
-                if reports_session:
-                    self.assertEqual(
-                        cached["third_party_session"], _cached_window(0, 100, None, 18_000)
-                    )
-                else:
-                    self.assertNotIn("third_party_session", cached)
-
-    def test_active_session_with_only_expired_windows_keeps_cache(self) -> None:
-        now = self.NOW
-        before = json.dumps({
-            "gemini": _cached_window(44, 56, now + 5 * 86_400, 604_800),
-            "fetched_at": now - 10,
-        })
-        self.cache.write_text(before)
-        expired = _bucket(0.12, reset_time=_iso(now - 120))
-        quota = {"gemini-weekly": expired, "gemini-5h": expired}
-
-        with mock.patch.object(collector.time, "time", return_value=now):
-            rc, _, errors = self._run(json.dumps(_payload(quota)).encode())
-
-        self.assertEqual(rc, 0, errors)
-        self.assertEqual(self.cache.read_text(), before)
 
 
 class RenderSegmentsTests(unittest.TestCase):
