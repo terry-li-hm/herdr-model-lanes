@@ -432,49 +432,6 @@ class CacheTests(unittest.TestCase):
         )
         self.assertNotIn("access_token", json.dumps(claude_raw).lower())
 
-    def test_antigravity_cache_uses_oldest_known_pool_timestamp(self) -> None:
-        usage = quota.AntigravityUsage(
-            gemini=window(20, 80, 6 * 86_400),
-            third_party=window(0, 100, None),
-            fetched_at=NOW,
-        )
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / quota.ANTIGRAVITY_CACHE_FILENAME
-            quota.save_antigravity_cache(path, usage)
-            raw = json.loads(path.read_text())
-            for metadata, expected in (
-                ({"gemini": NOW - 60, "third_party": NOW - 600 + 0.5}, NOW - 600),
-                ({"gemini": NOW + 3, "third_party": NOW + 5}, NOW),
-                ({"gemini": NOW - 30, "third_party": False, "unknown": 1}, NOW - 30),
-            ):
-                with self.subTest(metadata=metadata):
-                    path.write_text(json.dumps({**raw, "pool_fetched_at": metadata}))
-                    self.assertEqual(
-                        quota.load_antigravity_cache(path),
-                        replace(usage, fetched_at=expected),
-                    )
-
-    def test_antigravity_cache_ignores_malformed_pool_timestamps(self) -> None:
-        usage = quota.AntigravityUsage(window(20, 80, 6 * 86_400), NOW)
-        invalid_epochs = (True, 0, -1, "123", float("nan"), float("inf"), 1e300, 10**400)
-        malformed = [
-            None,
-            [],
-            "invalid",
-            {},
-            {"unknown": 1},
-            *({"gemini": ts} for ts in invalid_epochs),
-        ]
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / quota.ANTIGRAVITY_CACHE_FILENAME
-            quota.save_antigravity_cache(path, usage)
-            raw = json.loads(path.read_text())
-            self.assertEqual(quota.load_antigravity_cache(path), usage)
-            for index, metadata in enumerate(malformed):
-                with self.subTest(case=index):
-                    path.write_text(json.dumps({**raw, "pool_fetched_at": metadata}))
-                    self.assertEqual(quota.load_antigravity_cache(path), usage)
-
     def test_codex_cache_round_trips_and_ignores_bad_reset_credits(self) -> None:
         credit = quota.CodexResetCredit(NOW + 3_600, NOW - 3_600)
         codex = quota.CodexUsage(window(11, 89, 6 * 86_400), NOW, "pro", (credit,))
@@ -1113,40 +1070,6 @@ class PublicationTests(unittest.TestCase):
 
 
 class RefreshTests(unittest.TestCase):
-    @mock.patch("herdr_model_lanes.query_antigravity")
-    def test_antigravity_refreshes_at_oldest_pool_expiry(
-        self, query: mock.Mock
-    ) -> None:
-        cached = quota.AntigravityUsage(
-            gemini=window(0, 100, 7 * 86_400),
-            third_party=window(45, 55, 5 * 86_400),
-            fetched_at=NOW - 1,
-        )
-        oldest = NOW - quota.ANTIGRAVITY_REFRESH_INTERVAL_SECS
-        refreshed = replace(cached, gemini=window(20, 80, 6 * 86_400), fetched_at=NOW)
-        query.return_value = refreshed
-        with tempfile.TemporaryDirectory() as directory:
-            path = Path(directory) / quota.ANTIGRAVITY_CACHE_FILENAME
-            quota.save_antigravity_cache(path, cached)
-            raw = json.loads(path.read_text())
-            raw["pool_fetched_at"] = {
-                "gemini": oldest,
-                "third_party": cached.fetched_at,
-            }
-            path.write_text(json.dumps(raw))
-
-            self.assertEqual(
-                quota._refresh_antigravity(False, path, NOW - 1, None),
-                (replace(cached, fetched_at=oldest), False, None),
-            )
-            query.assert_not_called()
-            self.assertEqual(
-                quota._refresh_antigravity(False, path, NOW, None),
-                (refreshed, False, None),
-            )
-            query.assert_called_once_with(now=NOW, antigravity_command=None)
-            self.assertNotIn("pool_fetched_at", json.loads(path.read_text()))
-
     @mock.patch("herdr_model_lanes.publish_to_focused_workspace")
     @mock.patch("herdr_model_lanes.query_claude")
     @mock.patch("herdr_model_lanes.query_codex")
