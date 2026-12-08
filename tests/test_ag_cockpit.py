@@ -250,18 +250,121 @@ class CockpitTests(unittest.TestCase):
 
     def test_antigravity_freshness_boundaries(self):
         self.profile.mkdir()
-        for age, lane, reason, status in (
-            (1801, "neon", "antigravity_stale", "stale"),
-            (1800, "opus", "spillover_weekly_floor", "fresh"),
-            (-61, "neon", "antigravity_stale", "stale"),
-            (-60, "opus", "spillover_weekly_floor", "fresh"),
+        for age, weekly, lane, reason, status in (
+            (1801, 44, "neon", "antigravity_stale", "stale"),
+            (1800, 44, "neon", "antigravity_headroom", "fresh"),
+            (1801, 20, "opus", "spillover_weekly_floor", "fresh"),
+            (1800, 20, "opus", "spillover_weekly_floor", "fresh"),
+            (-61, 20, "neon", "antigravity_stale", "stale"),
+            (-60, 20, "opus", "spillover_weekly_floor", "fresh"),
         ):
-            with self.subTest(age=age):
-                write_json(self.ag_path, ag_cache(weekly=20, fetched_at=NOW - age))
+            with self.subTest(age=age, weekly=weekly):
+                write_json(self.ag_path, ag_cache(weekly=weekly, fetched_at=NOW - age))
                 plan = self.decide(lane, reason)
                 self.assertEqual(plan.antigravity.status, status)
                 self.assertEqual(plan.antigravity.fetched_at, NOW - age)
                 self.assertEqual(plan.antigravity.age_seconds, age)
+
+    def test_antigravity_old_weekly_window(self):
+        self.profile.mkdir()
+        fetched_at = NOW - 4 * 3_600
+        for remaining, reset, lane, reason, status in (
+            (15, WEEKLY_RESET, "opus", "spillover_weekly_floor", "fresh"),
+            (15, NOW - 1, "neon", "antigravity_reset", "reset"),
+            (15, NOW, "neon", "antigravity_reset", "reset"),
+            (100, None, "neon", "antigravity_reset", "reset"),
+            (44, WEEKLY_RESET, "neon", "antigravity_stale", "stale"),
+        ):
+            with self.subTest(remaining=remaining, reset=reset):
+                payload = ag_cache(weekly=remaining, fetched_at=fetched_at)
+                payload["gemini_weekly"] = ag_window(remaining, reset)
+                write_json(self.ag_path, payload)
+                plan = self.decide(lane, reason)
+                self.assertEqual(plan.antigravity.status, status)
+                self.assertEqual(plan.antigravity.weekly_resets_at, reset)
+
+    def test_antigravity_skew_rejection_precedes_reset(self):
+        payload = ag_cache(weekly=15, session=0, fetched_at=NOW + 61)
+        for reset in (WEEKLY_RESET, NOW):
+            with self.subTest(reset=reset):
+                payload["gemini_weekly"]["resets_at"] = reset
+                write_json(self.ag_path, payload)
+                plan = self.decide("neon", "antigravity_stale")
+                self.assertFalse(plan.antigravity.session_live)
+
+    def test_antigravity_weekly_span_limits(self):
+        self.profile.mkdir()
+        fetched_at = NOW - 4 * 3_600
+        for capture, reset, valid in (
+            (fetched_at, fetched_at + 604_800 + 3_600, True),
+            (fetched_at, fetched_at + 604_800 + 3_601, False),
+            (fetched_at, fetched_at + 8 * 86_400, False),
+            (NOW + 60, NOW + 61, True),
+            (NOW + 60, NOW + 60, False),
+            (NOW + 60, NOW + 59, False),
+        ):
+            for key in ("gemini_weekly", "gemini"):
+                with self.subTest(key=key, capture=capture, reset=reset):
+                    window = ag_window(15, reset)
+                    del window["window_seconds"]
+                    payload = {
+                        "fetched_at": capture,
+                        key: window,
+                        "gemini_session": ag_window(0, SESSION_RESET, 18_000),
+                    }
+                    write_json(self.ag_path, payload)
+                    if valid:
+                        plan = self.decide("opus", "spillover_weekly_floor")
+                        self.assertEqual(plan.antigravity.status, "fresh")
+                    else:
+                        plan = self.decide("neon", "antigravity_stale")
+                        self.assertEqual(plan.antigravity.status, "stale")
+                    self.assertTrue(plan.antigravity.session_live)
+
+    def test_antigravity_old_session_exhaustion_ends_at_reset(self):
+        self.profile.mkdir()
+        payload = ag_cache(weekly=44, session=0, fetched_at=NOW - 2 * 3_600)
+        reset = NOW + 7_200
+        window = payload["gemini_session"]
+        window["resets_at"] = reset
+        for omit_seconds in (False, True):
+            with self.subTest(omit_seconds=omit_seconds):
+                if omit_seconds:
+                    del window["window_seconds"]
+                write_json(self.ag_path, payload)
+                plan = self.decide("opus", "spillover_session_exhausted")
+                self.assertEqual(plan.antigravity.status, "fresh")
+                self.assertTrue(plan.antigravity.session_live)
+                at_reset = cockpit.decide_cockpit_launch(
+                    self.state, now=reset, home_dir=self.home
+                )
+                self.assertEqual(
+                    (at_reset.lane, at_reset.reason), ("neon", "antigravity_stale")
+                )
+                self.assertFalse(at_reset.antigravity.session_live)
+
+    def test_antigravity_session_span_limits(self):
+        self.profile.mkdir()
+        for age, span, seconds, live, reason in (
+            (7_200, 21_600, None, True, "spillover_session_exhausted"),
+            (7_200, 21_601, None, False, "antigravity_stale"),
+            (7_200, 21_601, 18_001.5, True, "spillover_session_exhausted"),
+            (7_200, 36_000, 18_000, False, "antigravity_stale"),
+            (60, 21_601, 18_000, False, "antigravity_headroom"),
+            (-60, 0, 18_000, False, "antigravity_headroom"),
+        ):
+            with self.subTest(age=age, span=span, seconds=seconds):
+                capture = NOW - age
+                payload = ag_cache(weekly=44, fetched_at=capture)
+                window = ag_window(0, capture + span, seconds)
+                if seconds is None:
+                    del window["window_seconds"]
+                payload["gemini_session"] = window
+                plan_lane = "opus" if live else "neon"
+                write_json(self.ag_path, payload)
+                plan = self.decide(plan_lane, reason)
+                self.assertEqual(plan.antigravity.session_live, live)
+                self.assertEqual(plan.antigravity.session_remaining, 0)
 
     def test_antigravity_weekly_reset_precedes_spillover(self):
         self.profile.mkdir()
@@ -364,26 +467,121 @@ class CockpitTests(unittest.TestCase):
     def test_claude_freshness_and_invalid_capture_time(self):
         self.profile.mkdir()
         write_json(self.ag_path, ag_cache(weekly=20))
-        for captured_at, status in (
-            (NOW - 7201, "stale"),
-            (NOW - 7200, "fresh"),
-            (NOW + 61, "stale"),
-            (NOW + 60, "fresh"),
-            (True, "stale"),
-            (None, "stale"),
+        for captured_at, weekly, status in (
+            (NOW - 7201, 16, "stale"),
+            (NOW - 7201, 90, "fresh"),
+            (NOW - 7200, 90, "fresh"),
+            (NOW + 61, 90, "stale"),
+            (NOW + 60, 90, "fresh"),
+            (True, 90, "stale"),
+            (None, 90, "stale"),
         ):
-            with self.subTest(captured_at=captured_at):
+            with self.subTest(captured_at=captured_at, weekly=weekly):
                 write_json(
-                    self.claude_path, claude_cache(weekly=90, captured_at=captured_at)
+                    self.claude_path, claude_cache(weekly=weekly, captured_at=captured_at)
                 )
                 if status == "stale":
                     plan = self.decide("opus", "spillover_weekly_floor")
                     self.assertIsNone(plan.claude.weekly_remaining)
                 else:
                     plan = self.decide("neon", "claude_weekly_low")
+                    self.assertEqual(plan.claude.weekly_remaining, 10.0)
                 self.assertEqual(plan.claude.status, status)
                 expected_capture = captured_at if type(captured_at) is int else None
                 self.assertEqual(plan.claude.captured_at, expected_capture)
+
+    def test_claude_old_exhaustion_ends_at_reset(self):
+        self.profile.mkdir()
+        write_json(self.ag_path, ag_cache(weekly=15, fetched_at=NOW - 4 * 3_600))
+        for key, label, used, capture, reset, reason in (
+            ("seven_day", "weekly", 92, NOW - 6 * 3_600, WEEKLY_RESET, "claude_weekly_low"),
+            (
+                "five_hour",
+                "session",
+                100,
+                NOW - 3 * 3_600,
+                SESSION_RESET,
+                "claude_session_exhausted",
+            ),
+        ):
+            for reset_at in (reset, NOW, NOW - 1):
+                with self.subTest(key=key, reset_at=reset_at):
+                    write_json(
+                        self.claude_path,
+                        {"captured_at": capture, key: claude_window(used, reset_at)},
+                    )
+                    if reset_at > NOW:
+                        plan = self.decide("neon", reason)
+                        self.assertEqual(plan.claude.status, "fresh")
+                    else:
+                        plan = self.decide("opus", "spillover_weekly_floor")
+                        self.assertEqual(plan.claude.status, "reset")
+                    self.assertEqual(
+                        getattr(plan.claude, f"{label}_remaining"), 100.0 - used
+                    )
+                    self.assertEqual(getattr(plan.claude, f"{label}_resets_at"), reset_at)
+
+    def test_claude_window_span_limits(self):
+        self.profile.mkdir()
+        write_json(self.ag_path, ag_cache(weekly=15))
+        for key, used, seconds, too_long, reason in (
+            ("seven_day", 92, 604_800, 8 * 86_400, "claude_weekly_low"),
+            ("five_hour", 100, 18_000, 10 * 3_600, "claude_session_exhausted"),
+        ):
+            for capture, span, valid in (
+                (NOW - 3 * 3_600, seconds + 3_600, True),
+                (NOW - 60, seconds + 3_601, False),
+                (NOW - 60, too_long, False),
+                (NOW + 60, 1, True),
+                (NOW + 60, 0, False),
+                (NOW + 60, -1, False),
+            ):
+                with self.subTest(key=key, capture=capture, span=span):
+                    write_json(
+                        self.claude_path,
+                        {"captured_at": capture, key: claude_window(used, capture + span)},
+                    )
+                    if valid:
+                        plan = self.decide("neon", reason)
+                        self.assertEqual(plan.claude.status, "fresh")
+                    else:
+                        plan = self.decide("opus", "spillover_weekly_floor")
+                        self.assertEqual(plan.claude.status, "stale")
+                        self.assertIsNone(plan.claude.weekly_resets_at)
+                        self.assertIsNone(plan.claude.session_resets_at)
+
+    def test_claude_implausible_exhaustion_does_not_override_other_window(self):
+        self.profile.mkdir()
+        write_json(self.ag_path, ag_cache(weekly=15))
+        for weekly, session, lane, reason in (
+            (
+                claude_window(92, NOW + 8 * 86_400),
+                claude_window(0, SESSION_RESET),
+                "opus",
+                "spillover_weekly_floor",
+            ),
+            (
+                claude_window(16),
+                claude_window(100, NOW + 10 * 3_600),
+                "opus",
+                "spillover_weekly_floor",
+            ),
+            (
+                claude_window(92, NOW + 8 * 86_400),
+                claude_window(100, SESSION_RESET),
+                "neon",
+                "claude_session_exhausted",
+            ),
+        ):
+            with self.subTest(weekly=weekly, session=session):
+                write_json(
+                    self.claude_path,
+                    {"captured_at": NOW - 60, "seven_day": weekly, "five_hour": session},
+                )
+                plan = self.decide(lane, reason)
+                self.assertEqual(plan.claude.status, "fresh")
+                self.assertEqual(plan.claude.weekly_resets_at, weekly["resets_at"])
+                self.assertEqual(plan.claude.session_resets_at, session["resets_at"])
 
     def test_claude_expired_or_malformed_windows_allow_spillover(self):
         self.profile.mkdir()
@@ -393,7 +591,7 @@ class CockpitTests(unittest.TestCase):
             (claude_window(True), claude_window(float("inf")), "missing", None, None),
             (claude_window(101), claude_window(100, True), "missing", None, None),
             (claude_window(100, NOW), {}, "reset", 0.0, None),
-            (None, claude_window(10), "fresh", None, 90.0),
+            (None, claude_window(10, SESSION_RESET), "fresh", None, 90.0),
             (claude_window(0), None, "fresh", 100.0, None),
         ):
             with self.subTest(weekly=weekly, session=session):

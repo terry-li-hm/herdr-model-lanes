@@ -15,6 +15,8 @@ from pathlib import Path
 ANTIGRAVITY_CACHE_FILENAME = "antigravity-quota.json"
 ANTIGRAVITY_WEEKLY_RESERVE_FLOOR = 20
 ROUTE_WINDOW_SECONDS = 604_800
+SESSION_WINDOW_SECONDS = 18_000
+WINDOW_SPAN_SLACK_SECONDS = 3_600
 CLAUDE_MAIN_PROFILE_DIRNAME = ".claude-account6"
 CLAUDE_MAIN_PROFILES_DIRNAME = "profiles"
 CLAUDE_STATUSLINE_CACHE_FILENAME = "claude-statusline.json"
@@ -52,6 +54,7 @@ class _CockpitAntigravityWindow:
     used_percent: int | float
     remaining_percent: int | float
     resets_at: int | None
+    window_seconds: int | float
 
 
 @dataclass(frozen=True)
@@ -178,12 +181,25 @@ def _whole_epoch(value: object) -> int | None:
     return epoch if epoch > 0 and value == epoch else None
 
 
-def _cockpit_antigravity_window(raw: object) -> _CockpitAntigravityWindow:
+def _plausible_window_span(
+    captured_at: int, resets_at: int | None, window_seconds: float
+) -> bool:
+    """Check that a reset could belong to the window observed at capture."""
+    return (
+        resets_at is not None
+        and captured_at < resets_at
+        and resets_at - captured_at <= window_seconds + WINDOW_SPAN_SLACK_SECONDS
+    )
+
+
+def _cockpit_antigravity_window(
+    raw: object, default_window_seconds: int
+) -> _CockpitAntigravityWindow:
     if not isinstance(raw, dict):
         raise TypeError("Antigravity window is not an object")
     used = raw.get("used_percent")
     remaining = raw.get("remaining_percent")
-    seconds = raw.get("window_seconds", ROUTE_WINDOW_SECONDS)
+    seconds = raw.get("window_seconds", default_window_seconds)
     if not (
         _is_number(used)
         and 0 <= used <= 100
@@ -199,7 +215,7 @@ def _cockpit_antigravity_window(raw: object) -> _CockpitAntigravityWindow:
     # The native CLI may omit the countdown for a fully unused bucket.
     if resets_at is None and not (reset is None and (used, remaining) == (0, 100)):
         raise ValueError("Antigravity window reset is invalid")
-    return _CockpitAntigravityWindow(used, remaining, resets_at)
+    return _CockpitAntigravityWindow(used, remaining, resets_at, seconds)
 
 
 def _read_cockpit_antigravity(state_dir: Path | None, now: int) -> _CockpitAntigravity:
@@ -213,8 +229,12 @@ def _read_cockpit_antigravity(state_dir: Path | None, now: int) -> _CockpitAntig
         return _CockpitAntigravity()
     try:
         windows = {
-            key: _cockpit_antigravity_window(doc[key])
-            for key in ("gemini_weekly", "gemini", "gemini_session")
+            key: _cockpit_antigravity_window(doc[key], seconds)
+            for key, seconds in (
+                ("gemini_weekly", ROUTE_WINDOW_SECONDS),
+                ("gemini", ROUTE_WINDOW_SECONDS),
+                ("gemini_session", SESSION_WINDOW_SECONDS),
+            )
             if doc.get(key) is not None
         }
     except (TypeError, ValueError):
@@ -225,12 +245,36 @@ def _read_cockpit_antigravity(state_dir: Path | None, now: int) -> _CockpitAntig
     session = windows.get("gemini_session")
     session_resets_at = session.resets_at if session is not None else None
     age = now - fetched_at
-    if not -COCKPIT_MAX_AHEAD_SECS <= age <= COCKPIT_ANTIGRAVITY_MAX_AGE_SECS:
+    session_live = False
+    if age < -COCKPIT_MAX_AHEAD_SECS:
         status = "stale"
     elif weekly.resets_at is None or weekly.resets_at <= now:
         status = "reset"
     else:
-        status = "fresh"
+        weekly_span_valid = _plausible_window_span(
+            fetched_at, weekly.resets_at, weekly.window_seconds
+        )
+        session_live = (
+            session is not None
+            and session_resets_at is not None
+            and session_resets_at > now
+            and _plausible_window_span(
+                fetched_at, session_resets_at, session.window_seconds
+            )
+        )
+        if not weekly_span_valid:
+            status = "stale"
+        elif age <= COCKPIT_ANTIGRAVITY_MAX_AGE_SECS:
+            status = "fresh"
+        else:
+            # Live exhaustion remains actionable without a fresh cache update.
+            weekly_exhausted = (
+                weekly.remaining_percent <= ANTIGRAVITY_WEEKLY_RESERVE_FLOOR
+            )
+            session_exhausted = (
+                session_live and session is not None and session.remaining_percent <= 0
+            )
+            status = "fresh" if weekly_exhausted or session_exhausted else "stale"
     return _CockpitAntigravity(
         status=status,
         fetched_at=fetched_at,
@@ -239,7 +283,7 @@ def _read_cockpit_antigravity(state_dir: Path | None, now: int) -> _CockpitAntig
         weekly_resets_at=weekly.resets_at,
         session_remaining=session.remaining_percent if session is not None else None,
         session_resets_at=session_resets_at,
-        session_live=session_resets_at is not None and session_resets_at > now,
+        session_live=session_live,
     )
 
 
@@ -266,17 +310,41 @@ def _read_cockpit_claude(
     if doc is None:
         return _CockpitClaude(profile_exists=True, status="missing")
     captured_at = _whole_epoch(doc.get("captured_at"))
-    if captured_at is None or not (
-        -CLAUDE_PACE_MAX_AHEAD_SECS <= now - captured_at <= CLAUDE_PACE_MAX_AGE_SECS
-    ):
+    if captured_at is None or now - captured_at < -CLAUDE_PACE_MAX_AHEAD_SECS:
         return _CockpitClaude(profile_exists=True, status="stale", captured_at=captured_at)
     weekly_remaining, weekly_reset = _cockpit_claude_window(doc.get("seven_day"))
     session_remaining, session_reset = _cockpit_claude_window(doc.get("five_hour"))
+    weekly_live = (
+        weekly_reset is not None
+        and weekly_reset > now
+        and _plausible_window_span(captured_at, weekly_reset, ROUTE_WINDOW_SECONDS)
+    )
+    session_live = (
+        session_reset is not None
+        and session_reset > now
+        and _plausible_window_span(captured_at, session_reset, SESSION_WINDOW_SECONDS)
+    )
+    weekly_blocked = (
+        weekly_live
+        and weekly_remaining is not None
+        and weekly_remaining <= COCKPIT_CLAUDE_WEEKLY_FLOOR
+    )
+    session_blocked = (
+        session_live and session_remaining is not None and session_remaining <= 0
+    )
     resets = [reset for reset in (weekly_reset, session_reset) if reset is not None]
-    if any(reset > now for reset in resets):
+    if weekly_blocked or session_blocked:
+        status = "fresh"
+    elif resets and all(reset <= now for reset in resets):
+        status = "reset"
+    elif now - captured_at > CLAUDE_PACE_MAX_AGE_SECS:
+        status = "stale"
+    elif weekly_live or session_live:
         status = "fresh"
     else:
-        status = "reset" if resets else "missing"
+        status = "stale" if resets else "missing"
+    if status == "stale":
+        return _CockpitClaude(profile_exists=True, status=status, captured_at=captured_at)
     return _CockpitClaude(
         profile_exists=True,
         status=status,
@@ -317,15 +385,23 @@ def decide_cockpit_launch(
             if not claude.profile_exists:
                 reason = "claude_profile_missing"
             elif (
-                claude.weekly_resets_at is not None
+                claude.captured_at is not None
+                and claude.weekly_resets_at is not None
                 and claude.weekly_resets_at > now
+                and _plausible_window_span(
+                    claude.captured_at, claude.weekly_resets_at, ROUTE_WINDOW_SECONDS
+                )
                 and claude.weekly_remaining is not None
                 and claude.weekly_remaining <= COCKPIT_CLAUDE_WEEKLY_FLOOR
             ):
                 reason = "claude_weekly_low"
             elif (
-                claude.session_resets_at is not None
+                claude.captured_at is not None
+                and claude.session_resets_at is not None
                 and claude.session_resets_at > now
+                and _plausible_window_span(
+                    claude.captured_at, claude.session_resets_at, SESSION_WINDOW_SECONDS
+                )
                 and claude.session_remaining is not None
                 and claude.session_remaining <= 0
             ):
