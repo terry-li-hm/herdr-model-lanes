@@ -12,6 +12,11 @@ Cx 6%!! · 2d17h | Cl 91% · 5d13h
 Claude's five-hour or Sonnet allowance appears only when it is tighter than the
 overall weekly allowance or below 20%.
 
+Every quota figure this repository displays, in the workspace row and in both
+bundled status lines, is the share still left. The status lines' Claude pace
+mark follows the same direction: a plus sign means spending slower than the
+week is passing.
+
 ## Data sources and credential boundary
 
 Codex is queried through the official local app-server over stdio JSON-RPC:
