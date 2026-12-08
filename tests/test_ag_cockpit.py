@@ -1,0 +1,605 @@
+import contextlib
+import io
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+from unittest import mock
+
+import ag_cockpit as cockpit
+import herdr_model_lanes as quota
+
+NOW = 1_700_000_000
+WEEKLY_RESET = NOW + 86_400
+SESSION_RESET = NOW + 3_600
+OPUS_COMMAND = (
+    "claude",
+    "--dangerously-skip-permissions",
+    "--model",
+    "claude-opus-5-5",
+    "--effort",
+    "xhigh",
+)
+OPUS_UNSET = [
+    "CLAUDE_CODE_OAUTH_TOKEN",
+    "CLAUDE_CODE_OAUTH_TOKEN_FILE_DESCRIPTOR",
+    "ANTHROPIC_API_KEY",
+    "ANTHROPIC_AUTH_TOKEN",
+    "ANTHROPIC_BASE_URL",
+]
+
+
+def write_json(path, payload):
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps(payload), encoding="utf-8")
+
+
+def ag_window(remaining, resets_at=WEEKLY_RESET, seconds=604_800):
+    return {
+        "used_percent": 100 - remaining,
+        "remaining_percent": remaining,
+        "resets_at": resets_at,
+        "window_seconds": seconds,
+    }
+
+
+def ag_cache(weekly=44, session=91, *, fetched_at=NOW - 60):
+    return {
+        "fetched_at": fetched_at,
+        "gemini": ag_window(weekly),
+        "gemini_weekly": ag_window(weekly),
+        "gemini_session": ag_window(session, SESSION_RESET, 18_000),
+    }
+
+
+def claude_window(utilization, resets_at=WEEKLY_RESET):
+    return {"utilization": utilization, "resets_at": resets_at}
+
+
+def claude_cache(weekly=16, session=0, *, captured_at=NOW - 60):
+    return {
+        "captured_at": captured_at,
+        "seven_day": claude_window(weekly),
+        "five_hour": claude_window(session, SESSION_RESET),
+    }
+
+
+class CockpitTests(unittest.TestCase):
+    def setUp(self):
+        root = Path(self.enterContext(tempfile.TemporaryDirectory()))
+        self.state = root / "state"
+        self.state.mkdir()
+        self.home = root / "home"
+        self.home.mkdir()
+        self.profile = self.home / ".claude-account6"
+        self.ag_path = self.state / "antigravity-quota.json"
+        self.claude_path = (
+            self.state / "profiles" / ".claude-account6" / "claude-statusline.json"
+        )
+        self.opus_set = {
+            "CLAUDE_CONFIG_DIR": str(self.profile),
+            "DISABLE_ERROR_REPORTING": "1",
+            "DISABLE_FEEDBACK_COMMAND": "1",
+            "CLAUDE_CODE_DISABLE_FEEDBACK_SURVEY": "1",
+        }
+        for name in (
+            "refresh",
+            "query_antigravity",
+            "query_claude",
+            "read_picker_choice",
+            "resolve_route",
+        ):
+            blocker = mock.patch.object(quota, name, side_effect=AssertionError(name))
+            self.addCleanup(self.enterContext(blocker).assert_not_called)
+        blocker = mock.patch.object(
+            quota.subprocess, "run", side_effect=AssertionError("subprocess")
+        )
+        self.addCleanup(self.enterContext(blocker).assert_not_called)
+
+    def decide(self, lane, reason):
+        plan = cockpit.decide_cockpit_launch(self.state, now=NOW, home_dir=self.home)
+        self.assertEqual((plan.lane, plan.reason), (lane, reason))
+        if lane == "neon":
+            self.assertEqual(plan.model, "gemini-4-neon-high")
+            self.assertEqual(plan.command, ("agy",))
+            self.assertEqual(plan.env_set, {"AGY_CLI_HIDE_LOGO": "1"})
+            self.assertEqual(plan.env_unset, [])
+        else:
+            self.assertEqual(plan.model, "claude-opus-5-5")
+            self.assertEqual(plan.command, OPUS_COMMAND)
+            self.assertEqual(plan.env_set, self.opus_set)
+            self.assertEqual(plan.env_unset, OPUS_UNSET)
+        return plan
+
+    def capture(self, fn, *args, **kwargs):
+        out = io.StringIO()
+        err = io.StringIO()
+        with contextlib.redirect_stdout(out), contextlib.redirect_stderr(err):
+            result = fn(*args, **kwargs)
+        return result, out.getvalue(), err.getvalue()
+
+    def command(self, argv, **kwargs):
+        return self.capture(
+            cockpit.cockpit_command,
+            argv,
+            now=NOW,
+            state_dir=self.state,
+            home_dir=self.home,
+            **kwargs,
+        )
+
+    def test_antigravity_missing_and_invalid_documents(self):
+        self.assertEqual(
+            cockpit.decide_cockpit_launch(None, now=NOW).reason, "antigravity_missing"
+        )
+        self.decide("neon", "antigravity_missing")
+        for payload in (
+            "{",
+            "[]",
+            "null",
+            json.dumps({"fetched_at": NOW}),
+            json.dumps({**ag_cache(weekly=20), "source": "mock"}),
+            json.dumps({**ag_cache(weekly=20), "source": False}),
+            *(
+                json.dumps(ag_cache(fetched_at=value))
+                for value in (True, 0, NOW + 0.5, str(NOW))
+            ),
+        ):
+            with self.subTest(payload=payload):
+                self.ag_path.write_text(payload, encoding="utf-8")
+                plan = self.decide("neon", "antigravity_missing")
+                self.assertEqual(plan.antigravity.status, "missing")
+                self.assertIsNone(plan.antigravity.fetched_at)
+                self.assertEqual(plan.claude.status, "not_checked")
+
+    def test_antigravity_rejects_any_malformed_gemini_window(self):
+        for key, field, value in (
+            ("gemini_weekly", "used_percent", True),
+            ("gemini", "remaining_percent", False),
+            ("gemini_session", "window_seconds", True),
+            ("gemini_weekly", "resets_at", True),
+            ("gemini_weekly", "used_percent", 100.1),
+            ("gemini", "remaining_percent", -0.1),
+            ("gemini_session", "window_seconds", float("inf")),
+            ("gemini_session", "window_seconds", 0),
+            ("gemini_session", "window_seconds", None),
+            ("gemini_weekly", "resets_at", 0),
+            ("gemini_weekly", "resets_at", None),
+            ("gemini_weekly", "remaining_percent", "20"),
+        ):
+            with self.subTest(key=key, field=field, value=value):
+                payload = ag_cache(weekly=20)
+                payload[key][field] = value
+                write_json(self.ag_path, payload)
+                self.decide("neon", "antigravity_missing")
+        for key in ("gemini_weekly", "gemini", "gemini_session"):
+            with self.subTest(key=key):
+                write_json(self.ag_path, {**ag_cache(), key: False})
+                self.decide("neon", "antigravity_missing")
+
+    def test_antigravity_treats_null_windows_as_absent(self):
+        self.profile.mkdir()
+        payload = {**ag_cache(weekly=20), "gemini_session": None}
+        for key in ("gemini_weekly", "gemini"):
+            with self.subTest(key=key):
+                write_json(self.ag_path, {**payload, key: None})
+                antigravity = self.decide("opus", "spillover_weekly_floor").antigravity
+                self.assertEqual(antigravity.weekly_remaining, 20)
+                self.assertIsNone(antigravity.session_remaining)
+                self.assertIsNone(antigravity.session_resets_at)
+                self.assertFalse(antigravity.session_live)
+        write_json(self.ag_path, {**payload, "gemini_weekly": None, "gemini": None})
+        self.decide("neon", "antigravity_missing")
+
+    def test_antigravity_accepts_omitted_window_seconds(self):
+        self.profile.mkdir()
+        payload = ag_cache(weekly=44, session=0)
+        for key in ("gemini_weekly", "gemini", "gemini_session"):
+            del payload[key]["window_seconds"]
+        write_json(self.ag_path, payload)
+        self.decide("opus", "spillover_session_exhausted")
+
+    def test_antigravity_refuses_symlinks_and_oversized_files(self):
+        target = self.state / "target.json"
+        write_json(target, ag_cache(weekly=20))
+        self.ag_path.symlink_to(target)
+        self.decide("neon", "antigravity_missing")
+        self.ag_path.unlink()
+        self.ag_path.write_text(
+            json.dumps(ag_cache()) + " " * (64 * 1024), encoding="utf-8"
+        )
+        self.decide("neon", "antigravity_missing")
+
+    def test_antigravity_fifo_is_opened_nonblocking_and_rejected(self):
+        os.mkfifo(self.ag_path)
+        real_open = os.open
+
+        def nonblocking_open(path, flags):
+            self.assertEqual(path, self.ag_path)
+            self.assertTrue(flags & os.O_NONBLOCK)
+            return real_open(path, flags)
+
+        with mock.patch.object(
+            cockpit.os, "open", side_effect=nonblocking_open
+        ) as open_cache:
+            self.decide("neon", "antigravity_missing")
+        open_cache.assert_called_once()
+
+    def test_weekly_preference_and_legacy_fallback(self):
+        self.profile.mkdir()
+        payload = ag_cache(weekly=20)
+        payload["gemini"] = ag_window(44)
+        payload["source"] = None
+        write_json(self.ag_path, payload)
+        self.assertEqual(
+            self.decide("opus", "spillover_weekly_floor").antigravity.weekly_remaining,
+            20,
+        )
+        del payload["gemini_weekly"]
+        write_json(self.ag_path, payload)
+        self.assertEqual(
+            self.decide("neon", "antigravity_headroom").antigravity.weekly_remaining, 44
+        )
+        write_json(self.ag_path, {"gemini_weekly": ag_window(20), "fetched_at": NOW})
+        plan = self.decide("opus", "spillover_weekly_floor")
+        self.assertIsNone(plan.antigravity.session_remaining)
+        self.assertFalse(plan.antigravity.session_live)
+
+    def test_antigravity_freshness_boundaries(self):
+        self.profile.mkdir()
+        for age, lane, reason, status in (
+            (1801, "neon", "antigravity_stale", "stale"),
+            (1800, "opus", "spillover_weekly_floor", "fresh"),
+            (-61, "neon", "antigravity_stale", "stale"),
+            (-60, "opus", "spillover_weekly_floor", "fresh"),
+        ):
+            with self.subTest(age=age):
+                write_json(self.ag_path, ag_cache(weekly=20, fetched_at=NOW - age))
+                plan = self.decide(lane, reason)
+                self.assertEqual(plan.antigravity.status, status)
+                self.assertEqual(plan.antigravity.fetched_at, NOW - age)
+                self.assertEqual(plan.antigravity.age_seconds, age)
+
+    def test_antigravity_weekly_reset_precedes_spillover(self):
+        self.profile.mkdir()
+        for remaining, resets_at in ((20, NOW - 1), (20, NOW), (100, None)):
+            with self.subTest(resets_at=resets_at):
+                payload = ag_cache(weekly=remaining, session=0)
+                payload["gemini_weekly"] = ag_window(remaining, resets_at)
+                write_json(self.ag_path, payload)
+                plan = self.decide("neon", "antigravity_reset")
+                self.assertEqual(plan.antigravity.status, "reset")
+                self.assertEqual(plan.antigravity.weekly_resets_at, resets_at)
+                self.assertEqual(plan.claude.status, "not_checked")
+
+    def test_headroom_never_checks_claude(self):
+        with mock.patch.object(cockpit, "_read_cockpit_claude") as read_claude:
+            for weekly in (21, 20.5):
+                write_json(self.ag_path, ag_cache(weekly=weekly, session=1))
+                plan = self.decide("neon", "antigravity_headroom")
+                self.assertEqual(plan.antigravity.weekly_remaining, weekly)
+                self.assertTrue(plan.antigravity.session_live)
+                self.assertEqual(plan.claude.status, "not_checked")
+                self.assertFalse(plan.claude.profile_exists)
+            payload = ag_cache()
+            payload["gemini_session"] = ag_window(0, NOW, 18_000)
+            write_json(self.ag_path, payload)
+            plan = self.decide("neon", "antigravity_headroom")
+            self.assertEqual(plan.antigravity.session_remaining, 0)
+            self.assertFalse(plan.antigravity.session_live)
+        read_claude.assert_not_called()
+
+    def test_antigravity_spillover_triggers(self):
+        self.profile.mkdir()
+        write_json(self.claude_path, claude_cache())
+        for weekly, session, reason in (
+            (20, 80, "spillover_weekly_floor"),
+            (44, 0, "spillover_session_exhausted"),
+            (20, 0, "spillover_weekly_floor"),
+        ):
+            with self.subTest(weekly=weekly, session=session):
+                write_json(self.ag_path, ag_cache(weekly, session))
+                plan = self.decide("opus", reason)
+                self.assertEqual(plan.antigravity.session_remaining, session)
+                self.assertTrue(plan.antigravity.session_live)
+                self.assertEqual(plan.claude.status, "fresh")
+                self.assertTrue(plan.claude.profile_exists)
+
+    def test_claude_profile_must_be_a_real_directory(self):
+        write_json(self.ag_path, ag_cache(weekly=20))
+        write_json(self.claude_path, claude_cache(weekly=100))
+        target = self.home / "other-profile"
+        target.mkdir()
+        for kind in ("missing", "symlink", "file"):
+            with self.subTest(kind=kind):
+                if kind == "symlink":
+                    self.profile.symlink_to(target, target_is_directory=True)
+                elif kind == "file":
+                    self.profile.touch()
+                plan = self.decide("neon", "claude_profile_missing")
+                self.assertFalse(plan.claude.profile_exists)
+                self.assertEqual(plan.claude.status, "not_checked")
+                if kind != "missing":
+                    self.profile.unlink()
+
+    def test_claude_weekly_and_session_boundaries(self):
+        self.profile.mkdir()
+        write_json(self.ag_path, ag_cache(weekly=20))
+        for weekly, session, reset, lane, reason in (
+            (90, 100, SESSION_RESET, "neon", "claude_weekly_low"),
+            (89.5, 99.5, SESSION_RESET, "opus", "spillover_weekly_floor"),
+            (89.5, 100, SESSION_RESET, "neon", "claude_session_exhausted"),
+            (89.5, 100, NOW, "opus", "spillover_weekly_floor"),
+        ):
+            with self.subTest(weekly=weekly, session=session, reset=reset):
+                payload = claude_cache(weekly, session)
+                payload["five_hour"]["resets_at"] = reset
+                write_json(self.claude_path, payload)
+                plan = self.decide(lane, reason)
+                self.assertEqual(plan.claude.status, "fresh")
+                self.assertEqual(plan.claude.weekly_remaining, 100.0 - weekly)
+                self.assertEqual(plan.claude.session_remaining, 100.0 - session)
+                self.assertEqual(plan.claude.session_resets_at, reset)
+
+    def test_claude_cache_and_cache_directory_symlinks_are_missing(self):
+        self.profile.mkdir()
+        write_json(self.ag_path, ag_cache(weekly=20))
+        target = self.state / "other-cache"
+        write_json(target / "claude-statusline.json", claude_cache(weekly=100))
+        plan = self.decide("opus", "spillover_weekly_floor")
+        self.assertEqual(plan.claude.status, "missing")
+        self.claude_path.parent.mkdir(parents=True)
+        self.claude_path.symlink_to(target / "claude-statusline.json")
+        plan = self.decide("opus", "spillover_weekly_floor")
+        self.assertEqual(plan.claude.status, "missing")
+        self.claude_path.unlink()
+        self.claude_path.parent.rmdir()
+        self.claude_path.parent.symlink_to(target, target_is_directory=True)
+        plan = self.decide("opus", "spillover_weekly_floor")
+        self.assertEqual(plan.claude.status, "missing")
+
+    def test_claude_freshness_and_invalid_capture_time(self):
+        self.profile.mkdir()
+        write_json(self.ag_path, ag_cache(weekly=20))
+        for captured_at, status in (
+            (NOW - 7201, "stale"),
+            (NOW - 7200, "fresh"),
+            (NOW + 61, "stale"),
+            (NOW + 60, "fresh"),
+            (True, "stale"),
+            (None, "stale"),
+        ):
+            with self.subTest(captured_at=captured_at):
+                write_json(
+                    self.claude_path, claude_cache(weekly=90, captured_at=captured_at)
+                )
+                if status == "stale":
+                    plan = self.decide("opus", "spillover_weekly_floor")
+                    self.assertIsNone(plan.claude.weekly_remaining)
+                else:
+                    plan = self.decide("neon", "claude_weekly_low")
+                self.assertEqual(plan.claude.status, status)
+                expected_capture = captured_at if type(captured_at) is int else None
+                self.assertEqual(plan.claude.captured_at, expected_capture)
+
+    def test_claude_expired_or_malformed_windows_allow_spillover(self):
+        self.profile.mkdir()
+        write_json(self.ag_path, ag_cache(weekly=20))
+        for weekly, session, status, expected_weekly, expected_session in (
+            (claude_window(98, NOW - 60), claude_window(100, NOW), "reset", 2.0, 0.0),
+            (claude_window(True), claude_window(float("inf")), "missing", None, None),
+            (claude_window(101), claude_window(100, True), "missing", None, None),
+            (claude_window(100, NOW), {}, "reset", 0.0, None),
+            (None, claude_window(10), "fresh", None, 90.0),
+            (claude_window(0), None, "fresh", 100.0, None),
+        ):
+            with self.subTest(weekly=weekly, session=session):
+                payload = {"captured_at": NOW}
+                if weekly is not None:
+                    payload["seven_day"] = weekly
+                if session is not None:
+                    payload["five_hour"] = session
+                write_json(self.claude_path, payload)
+                plan = self.decide("opus", "spillover_weekly_floor")
+                self.assertEqual(plan.claude.status, status)
+                self.assertEqual(plan.claude.weekly_remaining, expected_weekly)
+                self.assertEqual(plan.claude.session_remaining, expected_session)
+
+    def test_exec_neon_preserves_base_environment(self):
+        exec_fn = mock.Mock()
+        base = {
+            "SENTINEL": "keep",
+            "ANTHROPIC_API_KEY": "keep too",
+            "AGY_CLI_HIDE_LOGO": "0",
+        }
+        self.assertEqual(self.command([], base_env=base, exec_fn=exec_fn), (0, "", ""))
+        exec_fn.assert_called_once_with(
+            "agy", ("agy",), {**base, "AGY_CLI_HIDE_LOGO": "1"}
+        )
+        self.assertEqual(base["AGY_CLI_HIDE_LOGO"], "0")
+
+    def test_exec_opus_sanitizes_a_copy_of_base_environment(self):
+        self.profile.mkdir()
+        write_json(self.ag_path, ag_cache(weekly=20))
+        exec_fn = mock.Mock()
+        base = dict.fromkeys(OPUS_UNSET, "remove") | {
+            "SENTINEL": "keep",
+            "CLAUDE_CONFIG_DIR": "old",
+        }
+        original = dict(base)
+        self.assertEqual(self.command([], base_env=base, exec_fn=exec_fn), (0, "", ""))
+        exec_fn.assert_called_once_with(
+            "claude", OPUS_COMMAND, {"SENTINEL": "keep", **self.opus_set}
+        )
+        self.assertEqual(base, original)
+
+    def test_exec_uses_os_environ_by_default_and_reports_a_missing_binary(self):
+        exec_fn = mock.Mock(side_effect=FileNotFoundError)
+        with mock.patch.dict(os.environ, {"SENTINEL": "keep"}, clear=True):
+            self.assertEqual(
+                self.command([], exec_fn=exec_fn),
+                (127, "", "ag cockpit: agy not found on PATH\n"),
+            )
+            exec_fn.assert_called_once_with(
+                "agy", ("agy",), {"SENTINEL": "keep", "AGY_CLI_HIDE_LOGO": "1"}
+            )
+            self.assertEqual(dict(os.environ), {"SENTINEL": "keep"})
+
+    def test_json_is_a_stable_complete_plan_and_does_not_execute(self):
+        self.profile.mkdir()
+        write_json(self.ag_path, ag_cache(weekly=20))
+        write_json(self.claude_path, claude_cache())
+        exec_fn = mock.Mock()
+        expected = {
+            "lane": "opus",
+            "model": "claude-opus-5-5",
+            "reason": "spillover_weekly_floor",
+            "command": list(OPUS_COMMAND),
+            "env_set": self.opus_set,
+            "env_unset": OPUS_UNSET,
+            "antigravity": {
+                "status": "fresh",
+                "fetched_at": NOW - 60,
+                "age_seconds": 60,
+                "weekly_remaining": 20,
+                "weekly_resets_at": WEEKLY_RESET,
+                "session_remaining": 91,
+                "session_resets_at": SESSION_RESET,
+                "session_live": True,
+            },
+            "claude": {
+                "profile_exists": True,
+                "status": "fresh",
+                "captured_at": NOW - 60,
+                "weekly_remaining": 84.0,
+                "weekly_resets_at": WEEKLY_RESET,
+                "session_remaining": 100.0,
+                "session_resets_at": SESSION_RESET,
+            },
+        }
+        for args in (["--json"], ["--dry-run", "--json"]):
+            with self.subTest(args=args):
+                self.assertEqual(
+                    self.command(args, exec_fn=exec_fn),
+                    (0, json.dumps(expected) + "\n", ""),
+                )
+        exec_fn.assert_not_called()
+
+    def test_dry_run_is_one_line_and_does_not_execute(self):
+        exec_fn = mock.Mock()
+        result, output, error = self.command(["--dry-run"], exec_fn=exec_fn)
+        self.assertEqual(result, 0)
+        self.assertEqual(error, "")
+        self.assertEqual(len(output.splitlines()), 1)
+        for text in ("neon", "antigravity_missing", "agy"):
+            self.assertIn(text, output)
+        exec_fn.assert_not_called()
+
+    def test_dispatch_and_default_environment_paths(self):
+        self.profile.mkdir()
+        write_json(self.ag_path, ag_cache(weekly=20))
+        env = {"HERDR_PLUGIN_STATE_DIR": str(self.state), "HOME": str(self.home)}
+        with (
+            mock.patch.dict(os.environ, env, clear=True),
+            mock.patch.object(cockpit.time, "time", return_value=NOW),
+        ):
+            for fn, args in (
+                (quota.main, ["ag", "cockpit", "--json"]),
+                (quota.ag_command, ["cockpit", "--dry-run", "--json"]),
+            ):
+                with self.subTest(fn=fn):
+                    code, out, err = self.capture(fn, args)
+                    self.assertEqual((code, err), (0, ""))
+                    payload = json.loads(out)
+                    self.assertEqual(payload["reason"], "spillover_weekly_floor")
+                    self.assertEqual(payload["env_set"], self.opus_set)
+
+    def test_missing_state_env_uses_ag_default_without_creating_directory(self):
+        with mock.patch.dict(
+            os.environ, {"XDG_STATE_HOME": str(self.state)}, clear=True
+        ):
+            code, out, err = self.capture(cockpit.cockpit_command, ["--json"], now=NOW)
+            self.assertEqual((code, err), (0, ""))
+            self.assertEqual(json.loads(out)["reason"], "antigravity_missing")
+            path = self.state / "herdr" / "plugins" / "terry.herdr-model-lanes"
+            self.assertEqual(os.environ["HERDR_PLUGIN_STATE_DIR"], str(path))
+            self.assertFalse(path.exists())
+
+    def test_help_and_bad_args_dispatch_without_cache_access(self):
+        with mock.patch.object(cockpit, "decide_cockpit_launch") as decide:
+            for fn, prefix in (
+                (quota.main, ["ag", "cockpit"]),
+                (quota.ag_command, ["cockpit"]),
+            ):
+                with self.subTest(fn=fn):
+                    result, stdout, stderr = self.capture(fn, [*prefix, "--help"])
+                    self.assertEqual((result, stderr), (0, ""))
+                    self.assertTrue(stdout.startswith("usage: ag cockpit"))
+                    self.assertIn("--dry-run", stdout)
+                    self.assertIn("--json", stdout)
+                    result, stdout, stderr = self.capture(fn, [*prefix, "--bogus"])
+                    self.assertEqual((result, stdout), (2, ""))
+                    self.assertTrue(stderr.startswith("usage: ag cockpit"))
+                    self.assertIn("unrecognized arguments: --bogus", stderr)
+        decide.assert_not_called()
+
+
+class CockpitImportTests(unittest.TestCase):
+    def run_python(self, code):
+        result = subprocess.run(
+            [sys.executable, "-B", "-c", code],
+            cwd=Path(cockpit.__file__).resolve().parent,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+
+    def test_reserve_floor_matches_quota(self):
+        self.assertEqual(
+            cockpit.ANTIGRAVITY_WEEKLY_RESERVE_FLOOR,
+            quota.ANTIGRAVITY_WEEKLY_RESERVE_FLOOR,
+        )
+
+    def test_cockpit_does_not_contain_credential_operations(self):
+        source = Path(cockpit.__file__).read_text(encoding="utf-8")
+        for marker in (".credentials.json", "find-generic-password", "Authorization"):
+            with self.subTest(marker=marker):
+                self.assertNotIn(marker, source)
+
+    def test_quota_imports_cockpit_only_on_dispatch(self):
+        self.run_python("""
+import sys
+import herdr_model_lanes as quota
+assert 'ag_cockpit' not in sys.modules
+assert quota.main(['ag', 'usage', '--help']) == 0
+assert 'ag_cockpit' not in sys.modules
+assert quota.main(['ag', 'cockpit', '--help']) == 0
+assert 'ag_cockpit' in sys.modules
+""")
+
+    def test_standalone_cockpit_does_not_import_quota(self):
+        self.run_python("""
+import sys
+import ag_cockpit
+assert 'herdr_model_lanes' not in sys.modules
+""")
+
+    def test_script_cockpit_dispatch_skips_full_runtime(self):
+        self.run_python("""
+import runpy
+import sys
+for flag, expected in [('--help', 0), ('--bogus', 2)]:
+    sys.argv = ['herdr_model_lanes.py', 'ag', 'cockpit', flag]
+    try:
+        runpy.run_path(sys.argv[0], run_name='__main__')
+    except SystemExit as exc:
+        assert exc.code == expected, exc.code
+    else:
+        raise AssertionError('expected SystemExit')
+    assert 'fcntl' not in sys.modules
+    assert 'herdr_model_lanes' not in sys.modules
+""")

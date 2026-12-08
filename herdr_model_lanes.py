@@ -4,8 +4,8 @@ Codex is queried through its local app-server. Claude Max, Grok, GLM,
 Antigravity, and Kimi Code usage each come from a bundled helper subprocess
 that is the sole credential boundary for that provider. The argparse CLI
 exposes ``refresh``, ``clear``, ``route``, and ``ag`` (including
-``ag usage``). This plugin sees only normalized usage JSON and never
-credentials.
+``ag usage`` and ``ag cockpit``). This plugin sees only normalized usage JSON
+and never credentials.
 """
 
 from __future__ import annotations
@@ -70,6 +70,11 @@ def _usage_parser(*, add_help: bool = True) -> argparse.ArgumentParser:
 _usage_args = None
 if __name__ == "__main__" and sys.argv[1:3] == ["ag", "usage"]:
     _usage_args = _usage_parser().parse_args(sys.argv[3:])
+
+if __name__ == "__main__" and sys.argv[1:3] == ["ag", "cockpit"]:
+    from ag_cockpit import cockpit_command
+
+    sys.exit(cockpit_command(sys.argv[3:]))
 
 import fcntl
 import json
@@ -2460,6 +2465,7 @@ def _ag_parser(*, add_help: bool = True) -> argparse.ArgumentParser:
             "  ag --classified\n"
             "  ag medium -y\n"
             "  ag usage [--json] [--refresh] [--plan]\n"
+            "  ag cockpit [--dry-run] [--json]\n"
             "\n"
             "Environment: AG_YES=1 skips the prompt; AG_TIMEOUT seconds until "
             "auto-accept (default 10)."
@@ -3342,12 +3348,20 @@ def ag_command(
     exec_fn=os.execvp,
     choice_fn=None,
 ) -> int:
-    """Dispatch the lane picker or a usage command."""
+    """Dispatch the lane picker, usage, or cockpit launcher."""
     if argv[:1] == ["usage"]:
         try:
             return usage_command(argv[1:], now=now)
         except SystemExit as exc:
             return int(exc.code or 0)
+    if argv[:1] == ["cockpit"]:
+        try:
+            return import_module("ag_cockpit").cockpit_command(argv[1:], now=now)
+        except SystemExit as exc:
+            if isinstance(exc.code, int) or exc.code is None:
+                return exc.code or 0
+            print(exc.code, file=sys.stderr)
+            return 1
     parser = _ag_parser()
     try:
         args = parser.parse_args(argv)
@@ -3454,8 +3468,8 @@ def main(argv: list[str]) -> int:
         return 0
     if argv[0] not in {"refresh", "clear", "route", "ag"}:
         argv = ["refresh", *argv]
-    if argv[0] == "ag" and argv[1:2] == ["usage"]:
-        # Usage has its own flags, separate from the picker.
+    if argv[0] == "ag" and argv[1:2] in (["usage"], ["cockpit"]):
+        # These subcommands have their own flags, separate from the picker.
         return ag_command(argv[1:])
     try:
         args = parser.parse_args(argv)
