@@ -4,6 +4,9 @@
 
 ### Changed
 
+- The Claude and Antigravity status lines now show quota remaining. Claude's
+  signed pace mark counts percentage points below spending pace. Cache files
+  are unchanged.
 - On Linux with Bash 5, the Antigravity and Claude status-line wrappers reuse
   the last render per agent process for five seconds without starting Python.
   Set `MODEL_LANES_STATUSLINE_MIN_INTERVAL=0` to disable the render cache.

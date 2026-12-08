@@ -279,8 +279,8 @@ class CollectorMainTests(unittest.TestCase):
         self.assertEqual(errors, "")
         self.assertEqual(
             output,
-            "Neon 4 xhigh | ctx 61K | 5h 1% (4h54m) | 7d 14% (5d23h)"
-            " | 3p 22% | 1t 1sub\n",
+            "Neon 4 xhigh | ctx 61K | 5h 99% (4h54m) | 7d 86% (5d23h)"
+            " | 3p 78% | 1t 1sub\n",
         )
         self.assertEqual(list(self.state.iterdir()), [])
 
@@ -291,7 +291,7 @@ class CollectorMainTests(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         self.assertEqual(errors, "")
-        self.assertIn("7d 14%", output)
+        self.assertIn("7d 86%", output)
         self.assertEqual(self.cache.read_bytes(), before)
 
     def test_oversize_input_is_refused_without_persistence(self) -> None:
@@ -468,8 +468,8 @@ class RenderSegmentsTests(unittest.TestCase):
 
         self.assertEqual(
             line,
-            "Neon 4 xhigh | ctx 143K | 5h 1% (4h54m) | 7d 14% (5d23h)"
-            " | 3p 22% | 2t 2sub",
+            "Neon 4 xhigh | ctx 143K | 5h 99% (4h54m) | 7d 86% (5d23h)"
+            " | 3p 78% | 2t 2sub",
         )
         self.assertTrue(line.isascii())
 
@@ -567,7 +567,7 @@ class RenderSegmentsTests(unittest.TestCase):
 
         self.assertEqual(
             line,
-            "Opus 5.5 high | ctx 61K | 3p5h 3% (4h54m) | 3p7d 14% (5d23h) | G 14% | 1t",
+            "Opus 5.5 high | ctx 61K | 3p5h 97% (4h54m) | 3p7d 86% (5d23h) | G 86% | 1t",
         )
 
     def test_untouched_primary_pool_renders_without_countdowns(self) -> None:
@@ -580,7 +580,7 @@ class RenderSegmentsTests(unittest.TestCase):
         windows = collector.parse_quota_document(document, self.NOW)
 
         self.assertEqual(
-            self._render(document, windows), "Opus 5.5 | 3p5h 0% | 3p7d 0%"
+            self._render(document, windows), "Opus 5.5 | 3p5h 100% | 3p7d 100%"
         )
 
     def test_a_gpt_model_id_also_switches_to_the_3p_pool(self) -> None:
@@ -601,10 +601,10 @@ class RenderSegmentsTests(unittest.TestCase):
 
         line = self._render(windows=windows)
 
-        self.assertNotIn("3p 0%", line)
+        self.assertNotIn("3p 100%", line)
         self.assertEqual(
             line,
-            "Neon 4 xhigh | ctx 143K | 5h 1% (4h54m) | 7d 14% (5d23h) | 2t 2sub",
+            "Neon 4 xhigh | ctx 143K | 5h 99% (4h54m) | 7d 86% (5d23h) | 2t 2sub",
         )
 
     def test_gemini_summary_shows_even_at_zero_use(self) -> None:
@@ -624,8 +624,8 @@ class RenderSegmentsTests(unittest.TestCase):
 
         line = self._render(document, windows)
 
-        self.assertIn("G 0%", line)
-        self.assertTrue(line.endswith("G 0%"))
+        self.assertIn("G 100%", line)
+        self.assertTrue(line.endswith("G 100%"))
 
     def test_countdown_formats_match_the_claude_collector(self) -> None:
         cases = {
@@ -641,7 +641,7 @@ class RenderSegmentsTests(unittest.TestCase):
                     **{"gemini-5h": _bucket(0.99, reset_in_secs=offset)}
                 )
                 line = self._render(windows=windows)
-                self.assertIn(f"5h 1% {expected}", line)
+                self.assertIn(f"5h 99% {expected}", line)
 
     def test_readings_near_a_limit_are_coloured(self) -> None:
         warn, high, reset = (
@@ -665,9 +665,19 @@ class RenderSegmentsTests(unittest.TestCase):
 
         self.assertEqual(
             line,
-            f"Argon 4 medium | ctx 143K | {warn}5h 70% (4h54m){reset}"
-            f" | {high}7d 90% (5d23h){reset} | {high}3p 95%{reset} | 2t 2sub",
+            f"Argon 4 medium | ctx 143K | {warn}5h 30% (4h54m){reset}"
+            f" | {high}7d 10% (5d23h){reset} | {high}3p 5%{reset} | 2t 2sub",
         )
+
+    def test_eight_percent_remaining_is_high_in_both_pools(self) -> None:
+        high, reset = collector.ANSI_HIGH, collector.ANSI_RESET
+        windows = self._windows(
+            **{"gemini-5h": _bucket(0.08), "3p-weekly": _bucket(0.08)}
+        )
+        line = self._render(windows=windows, color=True)
+
+        self.assertIn(f"{high}5h 8% (4h54m){reset}", line)
+        self.assertIn(f"{high}3p 8%{reset}", line)
 
     def test_calm_readings_carry_no_escape_codes_even_with_colour_on(self) -> None:
         document = self._document(model={"display_name": "Gemini 4 Argon (Medium)"})
@@ -691,7 +701,7 @@ class RenderSegmentsTests(unittest.TestCase):
         warn, reset = collector.ANSI_WARN, collector.ANSI_RESET
         line = self._render(color=True)
         self.assertIn(f"{warn}xhigh{reset}", line)
-        self.assertEqual(self._render(columns=20), "xhigh 143K 5h 1% 7d 14% 2t 2sub")
+        self.assertEqual(self._render(columns=20), "xhigh 143K 5h 99% 7d 86% 2t 2sub")
 
     def test_context_prefers_current_usage_and_falls_back(self) -> None:
         self.assertIn("ctx 143K", self._render())
@@ -714,7 +724,7 @@ class RenderSegmentsTests(unittest.TestCase):
         self.assertIn("ctx 61K", line)
 
     def test_invalid_or_absent_context_is_omitted(self) -> None:
-        expected = "Neon 4 xhigh | 5h 1% (4h54m) | 7d 14% (5d23h) | 3p 22% | 2t 2sub"
+        expected = "Neon 4 xhigh | 5h 99% (4h54m) | 7d 86% (5d23h) | 3p 78% | 2t 2sub"
         documents = [
             self._document(context_window=None),
             self._document(context_window={}),
@@ -793,10 +803,10 @@ class RenderSegmentsTests(unittest.TestCase):
         cases = [
             ((3, [{"status": "running"}, {"status": "done"}]), "3t 1sub"),
             ((1, [{"status": "done"}, "running"]), "1t"),
-            ((0, []), "3p 22%"),
-            ((None, None), "3p 22%"),
+            ((0, []), "3p 78%"),
+            ((None, None), "3p 78%"),
             (("2", [{"status": "running"}]), "1sub"),
-            ((True, None), "3p 22%"),
+            ((True, None), "3p 78%"),
         ]
         for (task_count, subagents), expected_tail in cases:
             with self.subTest(task_count=task_count, subagents=subagents):
@@ -809,20 +819,20 @@ class RenderSegmentsTests(unittest.TestCase):
     def test_detail_is_shed_in_order_as_the_terminal_narrows(self) -> None:
         # Usable width is columns minus the four-column margin.
         cases = {
-            None: "Neon 4 xhigh | ctx 143K | 5h 1% (4h54m) | 7d 14% (5d23h)"
-            " | 3p 22% | 2t 2sub",
-            120: "Neon 4 xhigh | ctx 143K | 5h 1% (4h54m) | 7d 14% (5d23h)"
-            " | 3p 22% | 2t 2sub",
-            79: "Neon 4 xhigh | ctx 143K | 5h 1% (4h54m) | 7d 14% (5d23h)"
-            " | 3p 22% | 2t 2sub",
-            78: "Neon 4 xhigh | ctx 143K | 5h 1% (4h54m) | 7d 14% (5d23h) | 2t 2sub",
-            69: "Neon 4 xhigh | ctx 143K | 5h 1% (4h54m) | 7d 14% | 2t 2sub",
-            61: "Neon 4 xhigh | 143K | 5h 1% (4h54m) | 7d 14% | 2t 2sub",
-            57: "Neon 4 xhigh | 143K | 5h 1% | 7d 14% | 2t 2sub",
-            49: "Neon 4 xhigh 143K 5h 1% 7d 14% 2t 2sub",
-            41: "xhigh 143K 5h 1% 7d 14% 2t 2sub",
-            40: "xhigh 143K 5h 1% 7d 14% 2t 2sub",
-            30: "xhigh 143K 5h 1% 7d 14% 2t 2sub",
+            None: "Neon 4 xhigh | ctx 143K | 5h 99% (4h54m) | 7d 86% (5d23h)"
+            " | 3p 78% | 2t 2sub",
+            120: "Neon 4 xhigh | ctx 143K | 5h 99% (4h54m) | 7d 86% (5d23h)"
+            " | 3p 78% | 2t 2sub",
+            80: "Neon 4 xhigh | ctx 143K | 5h 99% (4h54m) | 7d 86% (5d23h)"
+            " | 3p 78% | 2t 2sub",
+            79: "Neon 4 xhigh | ctx 143K | 5h 99% (4h54m) | 7d 86% (5d23h) | 2t 2sub",
+            69: "Neon 4 xhigh | ctx 143K | 5h 99% (4h54m) | 7d 86% | 2t 2sub",
+            61: "Neon 4 xhigh | 143K | 5h 99% (4h54m) | 7d 86% | 2t 2sub",
+            57: "Neon 4 xhigh | 143K | 5h 99% | 7d 86% | 2t 2sub",
+            49: "Neon 4 xhigh 143K 5h 99% 7d 86% 2t 2sub",
+            41: "xhigh 143K 5h 99% 7d 86% 2t 2sub",
+            40: "xhigh 143K 5h 99% 7d 86% 2t 2sub",
+            30: "xhigh 143K 5h 99% 7d 86% 2t 2sub",
         }
         for columns, expected in cases.items():
             with self.subTest(columns=columns):
@@ -837,14 +847,14 @@ class RenderSegmentsTests(unittest.TestCase):
         document = self._document(model={"display_name": "Gemini 4 Argon (Medium)"})
 
         self.assertEqual(
-            self._render(document, columns=42), "Argon 4 143K 5h 1% 7d 14% 2t 2sub"
+            self._render(document, columns=42), "Argon 4 143K 5h 99% 7d 86% 2t 2sub"
         )
         self.assertEqual(
-            self._render(document, columns=36), "143K 5h 1% 7d 14% 2t 2sub"
+            self._render(document, columns=36), "143K 5h 99% 7d 86% 2t 2sub"
         )
 
     def test_columns_come_from_the_payload_before_the_environment(self) -> None:
-        expected = "Neon 4 xhigh | 143K | 5h 1% (4h54m) | 7d 14% | 2t 2sub"
+        expected = "Neon 4 xhigh | 143K | 5h 99% (4h54m) | 7d 86% | 2t 2sub"
         with mock.patch.dict(os.environ, {"COLUMNS": "200"}):
             self.assertEqual(self._render(self._document(terminal_width=61)), expected)
         for bad in ("wide", 0, 9, 2001, 12.5, True):
@@ -864,8 +874,8 @@ class RenderSegmentsTests(unittest.TestCase):
         coloured = self._render(document, columns=80, color=True)
         self.assertEqual(
             plain,
-            "Neon 4 xhigh | ctx 360K | 5h 1% (4h54m) | 7d 14% (5d23h)"
-            " | 3p 22% | 2t 2sub",
+            "Neon 4 xhigh | ctx 360K | 5h 99% (4h54m) | 7d 86% (5d23h)"
+            " | 3p 78% | 2t 2sub",
         )
         self.assertEqual(
             coloured.replace(collector.ANSI_WARN, "").replace(collector.ANSI_RESET, ""),

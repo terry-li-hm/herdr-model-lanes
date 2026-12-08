@@ -8,15 +8,15 @@ files. The wrapper can cache the rendered line per agent process under
 ``render-cache``.
 
 The rendered line reads, left to right: model and reasoning effort, context
-depth in tokens, the active pool's 5h and weekly windows, a one-number
-summary of the other pool, and active task/subagent counts. The active
-pool follows the model: a Claude or GPT model reads the ``3p`` buckets with
-a Gemini summary, anything else reads the Gemini buckets with a ``3p``
-summary. Common display names are shortened to their codename, and a
-trailing effort suffix never appears twice. Segments whose source is
-absent are omitted or render ``n/a``, so the least important ones sit on
-the right where a narrow terminal truncates first. Readings near a limit
-are coloured unless ``NO_COLOR`` is set.
+depth in tokens, quota remaining for the active pool's 5h and weekly
+windows, a remaining-quota summary of the other pool, and active
+task/subagent counts. The active pool follows the model: a Claude or GPT
+model reads the ``3p`` buckets with a Gemini summary; anything else reads
+the Gemini buckets with a ``3p`` summary. Common display names are shortened
+to their codename, and a trailing effort suffix never appears twice. Segments
+whose source is absent are omitted or render ``n/a``, so the least important
+ones sit on the right where a narrow terminal truncates first. Readings near
+a limit are coloured unless ``NO_COLOR`` is set.
 
 The width comes from the payload's ``terminal_width`` (the CLI knows its
 real width) with the ``COLUMNS`` environment variable as a fallback; the
@@ -368,16 +368,17 @@ def _secondary_segment(
             return None
         label = "G"
     used = window["used_percent"]
-    return f"{label} {used}%", _level(used, QUOTA_WARN_PERCENT, QUOTA_HIGH_PERCENT)
+    remaining = window["remaining_percent"]
+    return f"{label} {remaining}%", _level(used, QUOTA_WARN_PERCENT, QUOTA_HIGH_PERCENT)
 
 
 def _window_segment(
     label: str, window: dict | None, now: int, *, countdown: bool = True
 ) -> tuple[str, str | None]:
-    """One quota window as (text, colour level)."""
+    """One quota window's remaining percentage as (text, colour level)."""
     if window is None:
         return f"{label} n/a", None
-    text = f"{label} {window['used_percent']}%"
+    text = f"{label} {window['remaining_percent']}%"
     if countdown and window["resets_at"] is not None:
         text += f" ({_countdown(window['resets_at'], now)})"
     return text, _level(window["used_percent"], QUOTA_WARN_PERCENT, QUOTA_HIGH_PERCENT)

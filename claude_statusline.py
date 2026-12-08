@@ -21,20 +21,18 @@ changed within the last minute, so an idle session can neither overwrite a
 busier session's newer reading nor stamp an old one as fresh.
 
 The rendered line reads, left to right: model and reasoning effort, context
-depth in tokens, the 5h and 7d windows, the model-scoped weekly limit when a
-fresh cache holds one, and a short label for a non-default
+depth in tokens, quota remaining for the 5h and 7d windows and the model-scoped
+weekly limit when a fresh cache holds one, and a short label for a non-default
 ``CLAUDE_CONFIG_DIR``. Segments whose source is absent are omitted, so the
 least important ones sit on the right where a narrow terminal truncates
 first. Readings near a limit are coloured unless ``NO_COLOR`` is set.
 
 The model-scoped weekly segment carries a signed pace mark right after its
-percentage: the scoped utilization minus the share of the week that had
-passed when the reading was taken, in whole percentage points (``Fable 91%
-+10`` means the scoped limit is being spent ten points faster than the week
-is passing; ``+0`` reads as on pace). The mark is shown only when the
-cached reading is no more than two hours old and its reset bounds the
-reading's own week, and a pace above +10 colours the segment at least
-yellow.
+remaining percentage. It counts whole points below spending pace: ``Fable
+9% -10`` means spending is ten points ahead of the week; ``+0`` reads as on
+pace. The mark is shown only when the cached reading is no more than two
+hours old and its reset bounds the reading's own week. A mark below -10
+colours the segment at least yellow.
 
 Claude Code exports the terminal width as ``COLUMNS``. When the full line
 would not fit, detail is shed in a fixed order until it does: the account
@@ -70,8 +68,8 @@ SCOPED_CACHE_MAX_AGE_SECS = 24 * 3600
 # segment itself stays visible for the full 24 hours above.
 PACE_MAX_AGE_SECS = 2 * 3600
 WEEK_SECS = 7 * 24 * 3600
-# A pace mark above this many points lifts the scoped segment's colour to at
-# least warn even when the utilization itself is calm.
+# Spending above pace by more than this many points lifts the scoped
+# segment's colour to at least warn, even when utilization itself is calm.
 PACE_WARN_ABOVE = 10
 MAX_INPUT_BYTES = 1 << 20
 MAX_CACHE_BYTES = 64 * 1024
@@ -348,12 +346,11 @@ def _round_half_up(value: float) -> int:
 
 
 def _scoped_pace(scoped: dict, now: int) -> int | None:
-    """Signed weekly pace in whole percentage points, or None when unusable.
+    """Whole percentage points below spending pace, or None when unusable.
 
-    Pace is the scoped utilization minus the share of the week that had
-    passed when the reading was taken, so ``+10`` reads as "ten points
-    ahead of the week". Rounded with ``_round_half_up``, matching the
-    sibling pace implementation. None when ``fetched_at`` is unusable or
+    Subtract the elapsed share of the week from scoped utilization, round
+    with ``_round_half_up``, then negate the result. ``+10`` means spending
+    is ten points behind the week. None when ``fetched_at`` is unusable or
     older than ``PACE_MAX_AGE_SECS``, or when ``resets_at - fetched_at``
     does not bound the reading's own week.
     """
@@ -366,7 +363,7 @@ def _scoped_pace(scoped: dict, now: int) -> int | None:
     if not 0 < remaining <= WEEK_SECS:
         return None
     elapsed_share = 1 - remaining / WEEK_SECS
-    return _round_half_up(scoped["utilization"] - 100 * elapsed_share)
+    return -_round_half_up(scoped["utilization"] - 100 * elapsed_share)
 
 
 def _window_segment(
@@ -377,23 +374,24 @@ def _window_segment(
     countdown: bool = True,
     pace: int | None = None,
 ) -> tuple[str, str | None]:
-    """One quota window as (text, colour level).
+    """One quota window's remaining percentage as (text, colour level).
 
-    ``pace``, when not None, is the signed weekly pace mark printed right
-    after the percentage and never shed; a pace above ``PACE_WARN_ABOVE``
-    lifts the colour level to at least ``warn``.
+    ``pace``, when not None, is the signed mark counting points below pace,
+    printed after the percentage and never shed. A mark below
+    ``-PACE_WARN_ABOVE`` lifts the colour level to at least ``warn``.
     """
     if window is None:
         return f"{label} n/a", None
     utilization = window["utilization"]
-    percent = int(utilization) if float(utilization).is_integer() else utilization
+    remaining = 100 - utilization
+    percent = int(remaining) if float(remaining).is_integer() else remaining
     text = f"{label} {percent}%"
     if pace is not None:
         text += f" {pace:+d}"
     if countdown:
         text += f" {_countdown(window['resets_at'], now)}"
     level = _level(utilization, QUOTA_WARN_PERCENT, QUOTA_HIGH_PERCENT)
-    if pace is not None and pace > PACE_WARN_ABOVE and level is None:
+    if pace is not None and pace < -PACE_WARN_ABOVE and level is None:
         level = "warn"
     return text, level
 

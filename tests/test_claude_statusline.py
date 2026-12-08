@@ -196,8 +196,8 @@ class CollectorMainTests(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         self.assertIn("Opus 4.5", output)
-        self.assertIn("5h 42.5%", output)
-        self.assertIn("7d 80%", output)
+        self.assertIn("5h 57.5%", output)
+        self.assertIn("7d 20%", output)
         self.assertTrue(self.cache.exists())
         mode = stat.S_IMODE(self.cache.stat().st_mode)
         self.assertEqual(mode, 0o600)
@@ -209,6 +209,23 @@ class CollectorMainTests(unittest.TestCase):
         self.assertEqual(cached["seven_day"]["utilization"], 80)
         leftovers = [p.name for p in self.state.iterdir() if p.name != self.cache.name]
         self.assertEqual(leftovers, [])
+
+    def test_save_cache_stores_used_utilization_after_rendering(self) -> None:
+        now = 1788950000
+        five_hour = {"utilization": 42.5, "resets_at": now + 3600}
+        seven_day = {"utilization": 80, "resets_at": now + 86400}
+
+        collector.render_status_line({}, five_hour, seven_day, now)
+        collector.save_cache(self.cache, now, five_hour, seven_day)
+
+        self.assertEqual(
+            json.loads(self.cache.read_text()),
+            {
+                "captured_at": now,
+                "five_hour": {"utilization": 42.5, "resets_at": now + 3600},
+                "seven_day": {"utilization": 80, "resets_at": now + 86400},
+            },
+        )
 
     def test_never_persists_sensitive_input_fields(self) -> None:
         rc, _, _ = self._run(
@@ -371,8 +388,8 @@ class CollectorMainTests(unittest.TestCase):
             rc, output, errors = self._run(payload)
 
         self.assertEqual(rc, 0)
-        self.assertIn("5h 10%", output)
-        self.assertIn("7d 20%", output)
+        self.assertIn("5h 90%", output)
+        self.assertIn("7d 80%", output)
         self.assertEqual(
             errors.strip(), "claude statusline warning: cannot persist cache"
         )
@@ -430,8 +447,8 @@ class CollectorMainTests(unittest.TestCase):
         rc, output, errors = self._run(json.dumps(idle).encode())
 
         self.assertEqual(rc, 0)
-        self.assertIn("5h 10%", output)
-        self.assertIn("7d 20%", output)
+        self.assertIn("5h 90%", output)
+        self.assertIn("7d 80%", output)
         self.assertEqual(errors, "")
         self.assertEqual(self.cache.read_text(), before)
 
@@ -480,7 +497,7 @@ class CollectorMainTests(unittest.TestCase):
         )
         rc, output, _ = self._run(json.dumps(idle).encode())
         self.assertEqual(rc, 0)
-        self.assertIn("7d 20%", output)
+        self.assertIn("7d 80%", output)
         self.assertFalse(self.cache.exists())
 
     def test_unusable_transcript_path_counts_as_current(self) -> None:
@@ -546,7 +563,7 @@ class ScopedLimitRenderTests(unittest.TestCase):
                     now,
                 )
         self.assertEqual(
-            line, "Fable 5.1 | 5h 12% 1h40m | 7d 38% | Fable 76% +32 3d22h"
+            line, "Fable 5.1 | 5h 88% 1h40m | 7d 62% | Fable 24% -32 3d22h"
         )
 
     def test_stale_or_reset_scoped_cache_is_ignored(self) -> None:
@@ -608,28 +625,31 @@ class PaceMarkTests(unittest.TestCase):
             {"model": "Fable"}, None, None, self.NOW, **kwargs
         )
 
-    def test_ahead_of_pace_renders_a_positive_token(self) -> None:
+    def test_spending_ahead_of_pace_renders_a_negative_token(self) -> None:
         # 112440 s = 31h14m left in the week, so 81.42% of it had passed:
-        # 91% utilization is ten points ahead of the week.
+        # 9% remaining is ten points less than the week has left.
         self._write_scoped(91.0, 112440)
-        self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a | Fable 91% +10 1d7h")
+        self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a | Fable 9% -10 1d7h")
 
-    def test_behind_pace_renders_a_negative_token(self) -> None:
+    def test_spending_behind_pace_renders_a_positive_token(self) -> None:
         self._write_scoped(20.0, 112440)
-        self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a | Fable 20% -61 1d7h")
+        self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a | Fable 80% +61 1d7h")
 
     def test_on_pace_renders_plus_zero(self) -> None:
         # Half the week gone, half the limit used.
         self._write_scoped(50.0, collector.WEEK_SECS // 2)
         self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a | Fable 50% +0 3d11h")
 
-    def test_rounding_is_half_up(self) -> None:
-        # Half the week gone: 60.5% sits ten and a half points ahead and
-        # 39.5% ten and a half behind; floor(value + 0.5) gives +11 and -10.
-        for utilization, mark in ((60.5, "+11"), (39.5, "-10")):
+    def test_pace_sign_is_flipped_after_half_up_rounding(self) -> None:
+        # At midweek, round the spending deltas +10.5 and -10.5 before
+        # flipping their signs, so the printed marks are -11 and +10.
+        for utilization, segment in (
+            (60.5, "Fable 39.5% -11"),
+            (39.5, "Fable 60.5% +10"),
+        ):
             with self.subTest(utilization=utilization):
                 self._write_scoped(utilization, collector.WEEK_SECS // 2)
-                self.assertIn(f"Fable {utilization}% {mark}", self._render())
+                self.assertIn(segment, self._render())
 
     def test_missing_reset_time_shows_no_scoped_segment_or_pace(self) -> None:
         caches = [
@@ -650,18 +670,16 @@ class PaceMarkTests(unittest.TestCase):
     def test_stale_reading_keeps_the_segment_but_sheds_the_pace(self) -> None:
         # Exactly two hours old still counts; anything older does not.
         self._write_scoped(91.0, 112440, fetched_age=collector.PACE_MAX_AGE_SECS)
-        self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a | Fable 91% +10 1d5h")
+        self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a | Fable 9% -10 1d5h")
         self._write_scoped(91.0, 112440, fetched_age=collector.PACE_MAX_AGE_SECS + 60)
-        self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a | Fable 91% 1d5h")
+        self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a | Fable 9% 1d5h")
 
     def test_reset_not_bounding_the_readings_week_sheds_the_pace(self) -> None:
         # A full week remaining is the largest share a reset can bound.
         self._write_scoped(91.0, collector.WEEK_SECS)
-        self.assertEqual(
-            self._render(), "Fable | 5h n/a | 7d n/a | Fable 91% +91 6d23h"
-        )
+        self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a | Fable 9% -91 6d23h")
         self._write_scoped(91.0, collector.WEEK_SECS + 1)
-        self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a | Fable 91% 6d23h")
+        self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a | Fable 9% 6d23h")
 
     def test_day_old_reading_shows_neither_segment_nor_pace(self) -> None:
         self._write_scoped(
@@ -669,22 +687,34 @@ class PaceMarkTests(unittest.TestCase):
         )
         self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a")
 
-    def test_pace_above_ten_colours_the_segment_at_least_warn(self) -> None:
+    def test_pace_mark_below_minus_ten_colours_the_segment_at_least_warn(self) -> None:
         warn, reset = collector.ANSI_WARN, collector.ANSI_RESET
-        # Utilization 20% is calm; the pace alone lifts the segment to warn.
+        # 80% remaining is calm; the pace alone lifts the segment to warn.
         self._write_scoped(20.0, 600000)
         self.assertEqual(
             self._render(color=True),
-            f"Fable | 5h n/a | 7d n/a | {warn}Fable 20% +19 6d22h{reset}",
+            f"Fable | 5h n/a | 7d n/a | {warn}Fable 80% -19 6d22h{reset}",
         )
 
-    def test_pace_of_ten_does_not_colour_a_calm_segment(self) -> None:
+    def test_pace_mark_of_minus_ten_does_not_colour_a_calm_segment(self) -> None:
         self._write_scoped(65.0, 272160)
         line = self._render(color=True)
-        self.assertEqual(line, "Fable | 5h n/a | 7d n/a | Fable 65% +10 3d3h")
+        self.assertEqual(line, "Fable | 5h n/a | 7d n/a | Fable 35% -10 3d3h")
         self.assertNotIn("\033", line)
 
-    def test_pace_token_survives_a_45_column_terminal(self) -> None:
+    def test_pace_warn_boundary_at_midweek(self) -> None:
+        warn, reset = collector.ANSI_WARN, collector.ANSI_RESET
+        for utilization, segment in (
+            (60.5, f"{warn}Fable 39.5% -11 3d11h{reset}"),
+            (60.0, "Fable 40% -10 3d11h"),
+        ):
+            with self.subTest(utilization=utilization):
+                self._write_scoped(utilization, collector.WEEK_SECS // 2)
+                self.assertEqual(
+                    self._render(color=True), f"Fable | 5h n/a | 7d n/a | {segment}"
+                )
+
+    def test_pace_token_survives_a_44_column_terminal(self) -> None:
         self._write_scoped(91.0, 112440)
         line = collector.render_status_line(
             {
@@ -695,10 +725,10 @@ class PaceMarkTests(unittest.TestCase):
             {"utilization": 27, "resets_at": self.NOW + 176400},
             self.NOW,
             color=False,
-            columns=45,
+            columns=44,
         )
-        self.assertEqual(line, "143K 5h 40% 7d 27% Fable 91% +10")
-        self.assertLessEqual(len(line), 45 - collector.STATUS_LINE_MARGIN_COLUMNS)
+        self.assertEqual(line, "143K 5h 60% 7d 73% Fable 9% -10")
+        self.assertLessEqual(len(line), 44 - collector.STATUS_LINE_MARGIN_COLUMNS)
 
 
 class RenderSegmentsTests(unittest.TestCase):
@@ -762,7 +792,7 @@ class RenderSegmentsTests(unittest.TestCase):
             line = self._render(self._document())
         self.assertEqual(
             line,
-            "Fable 5.2 xhigh | ctx 143K | 5h 40% 1h58m | 7d 27% | Fable 45% -26 2d1h | a6",
+            "Fable 5.2 xhigh | ctx 143K | 5h 60% 1h58m | 7d 73% | Fable 55% +26 2d1h | a6",
         )
         self.assertTrue(line.isascii())
 
@@ -773,11 +803,11 @@ class RenderSegmentsTests(unittest.TestCase):
         line = self._render(self._document())
         self.assertEqual(
             line,
-            "Fable 5.2 xhigh | ctx 143K | 5h 40% 1h58m | 7d 27% 2d1h | Fable 45% -40 1d1h",
+            "Fable 5.2 xhigh | ctx 143K | 5h 60% 1h58m | 7d 73% 2d1h | Fable 55% +40 1d1h",
         )
 
     def test_absent_or_invalid_context_and_effort_are_omitted(self) -> None:
-        expected = "Fable 5.2 | 5h 40% 1h58m | 7d 27% 2d1h"
+        expected = "Fable 5.2 | 5h 60% 1h58m | 7d 73% 2d1h"
         documents = [
             {"model": {"display_name": "Fable 5.2"}},
             self._document(effort=None, context_window=None),
@@ -828,12 +858,33 @@ class RenderSegmentsTests(unittest.TestCase):
         self.assertEqual(
             line,
             f"Fable 5.2 {warn}max{reset} | {warn}ctx 150K{reset}"
-            f" | {high}5h 90% 1m{reset} | {warn}7d 70% 1h00m{reset}",
+            f" | {high}5h 10% 1m{reset} | {warn}7d 30% 1h00m{reset}",
         )
         deep = self._render(
             self._document(context_window={"total_input_tokens": 200_000}), color=True
         )
         self.assertIn(f"{high}ctx 200K{reset}", deep)
+
+    def test_quota_colour_boundaries_at_30_and_10_percent_remaining(self) -> None:
+        warn, high, reset = (
+            collector.ANSI_WARN,
+            collector.ANSI_HIGH,
+            collector.ANSI_RESET,
+        )
+        for utilization, segment in (
+            (69, "5h 31% 1m"),
+            (70, f"{warn}5h 30% 1m{reset}"),
+            (89, f"{warn}5h 11% 1m{reset}"),
+            (90, f"{high}5h 10% 1m{reset}"),
+        ):
+            with self.subTest(utilization=utilization):
+                line = self._render(
+                    {"model": "Fable"},
+                    five_hour={"utilization": utilization, "resets_at": self.NOW + 60},
+                    seven_day=None,
+                    color=True,
+                )
+                self.assertEqual(line, f"Fable | {segment} | 7d n/a")
 
     def test_calm_readings_carry_no_escape_codes_even_with_colour_on(self) -> None:
         self.assertNotIn("\033", self._render(self._document(), color=True))
@@ -863,16 +914,16 @@ class RenderSegmentsTests(unittest.TestCase):
     def test_detail_is_shed_in_order_as_the_terminal_narrows(self) -> None:
         # Usable width is columns minus the four-column margin.
         cases = {
-            None: "Fable 5.2 xhigh | ctx 143K | 5h 40% 1h58m | 7d 27% | Fable 45% -26 2d1h | a6",
-            76: "Fable 5.2 xhigh | ctx 143K | 5h 40% 1h58m | 7d 27% | Fable 45% -26 2d1h",
-            75: "Fable 5.2 xhigh | ctx 143K | 5h 40% 1h58m | 7d 27% | Fable 45% -26 2d1h",
-            70: "Fable 5.2 xhigh | ctx 143K | 5h 40% 1h58m | 7d 27% | Fable 45% -26",
-            65: "Fable 5.2 xhigh | 143K | 5h 40% | 7d 27% | Fable 45% -26",
-            61: "Fable 5.2 xhigh | 143K | 5h 40% | 7d 27% | Fable 45% -26",
-            55: "Fable 5.2 xhigh 143K 5h 40% 7d 27% Fable 45% -26",
-            47: "Fable 5.2 143K 5h 40% 7d 27% Fable 45% -26",
-            41: "143K 5h 40% 7d 27% Fable 45% -26",
-            12: "143K 5h 40% 7d 27% Fable 45% -26",
+            None: "Fable 5.2 xhigh | ctx 143K | 5h 60% 1h58m | 7d 73% | Fable 55% +26 2d1h | a6",
+            76: "Fable 5.2 xhigh | ctx 143K | 5h 60% 1h58m | 7d 73% | Fable 55% +26 2d1h",
+            75: "Fable 5.2 xhigh | ctx 143K | 5h 60% 1h58m | 7d 73% | Fable 55% +26 2d1h",
+            70: "Fable 5.2 xhigh | ctx 143K | 5h 60% 1h58m | 7d 73% | Fable 55% +26",
+            65: "Fable 5.2 xhigh | 143K | 5h 60% | 7d 73% | Fable 55% +26",
+            61: "Fable 5.2 xhigh | 143K | 5h 60% | 7d 73% | Fable 55% +26",
+            55: "Fable 5.2 xhigh 143K 5h 60% 7d 73% Fable 55% +26",
+            47: "Fable 5.2 143K 5h 60% 7d 73% Fable 55% +26",
+            41: "143K 5h 60% 7d 73% Fable 55% +26",
+            12: "143K 5h 60% 7d 73% Fable 55% +26",
         }
         for columns, expected in cases.items():
             with self.subTest(columns=columns):
@@ -889,7 +940,7 @@ class RenderSegmentsTests(unittest.TestCase):
         coloured = self._render_at(76, document=document, color=True)
         self.assertEqual(
             plain,
-            "Fable 5.2 xhigh | ctx 212K | 5h 40% 1h58m | 7d 27% | Fable 45% -26 2d1h",
+            "Fable 5.2 xhigh | ctx 212K | 5h 60% 1h58m | 7d 73% | Fable 55% +26 2d1h",
         )
         self.assertEqual(
             coloured.replace(collector.ANSI_HIGH, "").replace(collector.ANSI_RESET, ""),
@@ -898,12 +949,12 @@ class RenderSegmentsTests(unittest.TestCase):
 
     def test_costly_effort_survives_the_narrowest_terminal(self) -> None:
         line = self._render_at(20, document=self._document(effort={"level": "max"}))
-        self.assertEqual(line, "max 143K 5h 40% 7d 27% Fable 45% -26")
+        self.assertEqual(line, "max 143K 5h 60% 7d 73% Fable 55% +26")
 
     def test_columns_come_from_the_environment_and_bad_values_are_ignored(self) -> None:
         full = self._render_at(None)
         for raw, expected in {
-            "61": "Fable 5.2 xhigh | 143K | 5h 40% | 7d 27% | Fable 45% -26",
+            "61": "Fable 5.2 xhigh | 143K | 5h 60% | 7d 73% | Fable 55% +26",
             "": full,
             "0": full,
             "-5": full,
@@ -942,7 +993,7 @@ class RenderSegmentsTests(unittest.TestCase):
             rc = collector.main([])
             output = stdio.stdout_text
         self.assertEqual(rc, 0)
-        self.assertTrue(output.startswith("Opus 4.5 high | ctx 61K | 5h 10% "))
+        self.assertTrue(output.startswith("Opus 4.5 high | ctx 61K | 5h 90% "))
         cache = json.loads((self.state / "claude-statusline.json").read_text())
         self.assertEqual(sorted(cache), ["captured_at", "five_hour", "seven_day"])
 
