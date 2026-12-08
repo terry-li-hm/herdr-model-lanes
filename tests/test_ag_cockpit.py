@@ -478,7 +478,8 @@ class CockpitTests(unittest.TestCase):
         ):
             with self.subTest(captured_at=captured_at, weekly=weekly):
                 write_json(
-                    self.claude_path, claude_cache(weekly=weekly, captured_at=captured_at)
+                    self.claude_path,
+                    claude_cache(weekly=weekly, captured_at=captured_at),
                 )
                 if status == "stale":
                     plan = self.decide("opus", "spillover_weekly_floor")
@@ -494,7 +495,14 @@ class CockpitTests(unittest.TestCase):
         self.profile.mkdir()
         write_json(self.ag_path, ag_cache(weekly=15, fetched_at=NOW - 4 * 3_600))
         for key, label, used, capture, reset, reason in (
-            ("seven_day", "weekly", 92, NOW - 6 * 3_600, WEEKLY_RESET, "claude_weekly_low"),
+            (
+                "seven_day",
+                "weekly",
+                92,
+                NOW - 6 * 3_600,
+                WEEKLY_RESET,
+                "claude_weekly_low",
+            ),
             (
                 "five_hour",
                 "session",
@@ -519,7 +527,9 @@ class CockpitTests(unittest.TestCase):
                     self.assertEqual(
                         getattr(plan.claude, f"{label}_remaining"), 100.0 - used
                     )
-                    self.assertEqual(getattr(plan.claude, f"{label}_resets_at"), reset_at)
+                    self.assertEqual(
+                        getattr(plan.claude, f"{label}_resets_at"), reset_at
+                    )
 
     def test_claude_window_span_limits(self):
         self.profile.mkdir()
@@ -539,7 +549,10 @@ class CockpitTests(unittest.TestCase):
                 with self.subTest(key=key, capture=capture, span=span):
                     write_json(
                         self.claude_path,
-                        {"captured_at": capture, key: claude_window(used, capture + span)},
+                        {
+                            "captured_at": capture,
+                            key: claude_window(used, capture + span),
+                        },
                     )
                     if valid:
                         plan = self.decide("neon", reason)
@@ -576,7 +589,11 @@ class CockpitTests(unittest.TestCase):
             with self.subTest(weekly=weekly, session=session):
                 write_json(
                     self.claude_path,
-                    {"captured_at": NOW - 60, "seven_day": weekly, "five_hour": session},
+                    {
+                        "captured_at": NOW - 60,
+                        "seven_day": weekly,
+                        "five_hour": session,
+                    },
                 )
                 plan = self.decide(lane, reason)
                 self.assertEqual(plan.claude.status, "fresh")

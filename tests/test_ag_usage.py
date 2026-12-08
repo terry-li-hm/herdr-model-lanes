@@ -345,7 +345,9 @@ class UsageCommandTests(HermeticUsageTests):
                 },
             )
 
-    def test_antigravity_plan_session_warning_requires_live_low_nonstale_window(self) -> None:
+    def test_antigravity_plan_session_warning_requires_live_low_nonstale_window(
+        self,
+    ) -> None:
         weekly = window(15, 85, 86_400)
         for session, stale, json_has_session in (
             (window(90, 10, 0, 18_000), False, False),
@@ -364,7 +366,9 @@ class UsageCommandTests(HermeticUsageTests):
                 code, planned = self.run_usage(["--plan"])
                 self.assertEqual(code, 0)
                 gemini_line = next(
-                    line for line in planned.splitlines() if line.startswith("Antigravity Gemini")
+                    line
+                    for line in planned.splitlines()
+                    if line.startswith("Antigravity Gemini")
                 )
                 self.assertNotIn(" · 5h ", gemini_line)
                 code, encoded = self.run_usage(["--plan", "--json"])
@@ -624,7 +628,9 @@ class UsageCommandTests(HermeticUsageTests):
                 row = quota.UsageRow("antigravity", "Ag", quota_window, False, None)
                 self.assertEqual(quota.usage_plan_state(row, NOW), expected)
 
-    def test_plan_state_antigravity_reserve_floor_does_not_apply_to_other_rows(self) -> None:
+    def test_plan_state_antigravity_reserve_floor_does_not_apply_to_other_rows(
+        self,
+    ) -> None:
         cases = (
             ("codex", window(33, 67, int(5.84 * 86_400)), "conserve"),
             ("antigravity_claude", window(33, 67, int(5.84 * 86_400)), "conserve"),
@@ -894,7 +900,9 @@ class ScopedUsageTests(HermeticUsageTests):
             if name != "antigravity":
                 self.assertEqual(calls, [], name)
 
-    def test_scope_preserves_evidence_and_uses_only_selected_rows_for_status(self) -> None:
+    def test_scope_preserves_evidence_and_uses_only_selected_rows_for_status(
+        self,
+    ) -> None:
         exhausted = quota.AntigravityUsage(None, NOW, window(100, 0, -1, 18_000))
         self.stub_refresh("antigravity", exhausted, error="cached fallback", stale=True)
         self.stub_refresh("claude", None, error="Claude offline")

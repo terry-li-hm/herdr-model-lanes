@@ -24,7 +24,7 @@ def require_cache_support():
         [
             BASH,
             "-c",
-            '(( BASH_VERSINFO[0] >= 5 )) && [[ -n ${EPOCHSECONDS-} && -r /proc/$PPID/stat ]]',
+            "(( BASH_VERSINFO[0] >= 5 )) && [[ -n ${EPOCHSECONDS-} && -r /proc/$PPID/stat ]]",
         ],
         check=False,
     )
@@ -70,7 +70,9 @@ def cache_dir(env):
 
 
 def starttime(pid):
-    return Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[19].decode()
+    return (
+        Path(f"/proc/{pid}/stat").read_bytes().rsplit(b")", 1)[1].split()[19].decode()
+    )
 
 
 def cache_path(harness, env, pid=None, ticks=None):
@@ -140,7 +142,9 @@ def test_forwarding_ignores_render_cache(harness, env):
     seed(path, b"cached")
     previous = path.read_bytes()
     env["MODEL_LANES_RENDER_CACHE"] = str(path)
-    downstream = "import sys; sys.stdout.buffer.write(bytes(1) + sys.stdin.buffer.read())"
+    downstream = (
+        "import sys; sys.stdout.buffer.write(bytes(1) + sys.stdin.buffer.read())"
+    )
     args = ("--", sys.executable, "-c", downstream)
     assert render(harness, env, args=args) == b"\0" + PAYLOAD
     assert b"First model" in render(harness, env, args=("--",))
@@ -206,7 +210,9 @@ subprocess.run(command, check=True)
 
 def test_harness_keys_never_collide(env):
     outputs = {name: render(name, env) for name in HARNESSES}
-    assert set(cache_dir(env).iterdir()) == {cache_path(name, env) for name in HARNESSES}
+    assert set(cache_dir(env).iterdir()) == {
+        cache_path(name, env) for name in HARNESSES
+    }
     for name, output in outputs.items():
         assert render(name, dict(env, PATH="/nonexistent"), OTHER_PAYLOAD) == output
 

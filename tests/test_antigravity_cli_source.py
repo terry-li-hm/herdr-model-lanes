@@ -100,7 +100,8 @@ class NativeParserTests(unittest.TestCase):
         windows = cli.parse_usage(payload)
 
         self.assertEqual(
-            set(windows), {"gemini", "gemini_session", "third_party", "third_party_session"}
+            set(windows),
+            {"gemini", "gemini_session", "third_party", "third_party_session"},
         )
         for pool, remaining in (("gemini", 28), ("third_party", 12)):
             self.assertEqual(windows[pool], windows[f"{pool}_session"])
@@ -424,7 +425,9 @@ class LegacyNativeReaderTests(unittest.TestCase):
                 gemini,
                 NOW,
                 unused,
-                gemini_weekly=quota.QuotaWindow(2, 98, self.NATIVE_WEEKLY_RESET, 604_800),
+                gemini_weekly=quota.QuotaWindow(
+                    2, 98, self.NATIVE_WEEKLY_RESET, 604_800
+                ),
                 gemini_session=gemini,
                 third_party_weekly=unused,
                 third_party_session=quota.QuotaWindow(0, 100, None, 18_000),

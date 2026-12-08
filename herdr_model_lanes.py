@@ -3149,10 +3149,10 @@ def usage_plan_state(row: UsageRow, now: int) -> str:
         return "unknown"
     if window.resets_at is None:
         # A full long window has capacity, but no active reset to race.
-        if (
-            (window.used_percent, window.remaining_percent) == (0, 100)
-            and window.window_seconds > SURPLUS_RESET_WINDOW_SECS
-        ):
+        if (window.used_percent, window.remaining_percent) == (
+            0,
+            100,
+        ) and window.window_seconds > SURPLUS_RESET_WINDOW_SECS:
             return "on_pace"
         return "unknown"
     if window.resets_at <= now:
@@ -3179,7 +3179,9 @@ def usage_plan_state(row: UsageRow, now: int) -> str:
     ):
         return "surplus"
     if row.name == "antigravity" and window.window_seconds > SURPLUS_RESET_WINDOW_SECS:
-        return "conserve" if remaining <= ANTIGRAVITY_WEEKLY_RESERVE_FLOOR else "on_pace"
+        return (
+            "conserve" if remaining <= ANTIGRAVITY_WEEKLY_RESERVE_FLOOR else "on_pace"
+        )
     if remaining < 20 or health is None or health < PLANNING_HEALTH_FLOOR:
         return "conserve"
     return "on_pace"

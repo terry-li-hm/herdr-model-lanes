@@ -159,8 +159,20 @@ class ParseTests(unittest.TestCase):
         ):
             buckets = []
             for suffix, label, remaining, reset, seconds in (
-                ("weekly", "weekly", weekly, weekly_reset, helper.WEEKLY_WINDOW_SECONDS),
-                ("session", "5h", session, session_reset, helper.FIVE_HOUR_WINDOW_SECONDS),
+                (
+                    "weekly",
+                    "weekly",
+                    weekly,
+                    weekly_reset,
+                    helper.WEEKLY_WINDOW_SECONDS,
+                ),
+                (
+                    "session",
+                    "5h",
+                    session,
+                    session_reset,
+                    helper.FIVE_HOUR_WINDOW_SECONDS,
+                ),
             ):
                 buckets.extend(
                     {"window": label, "remainingFraction": fraction, "resetTime": reset}

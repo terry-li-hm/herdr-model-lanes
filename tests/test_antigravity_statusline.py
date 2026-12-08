@@ -57,7 +57,10 @@ def _iso(epoch: int) -> str:
 
 
 def _cached_window(
-    used_percent: int, remaining_percent: int, resets_at: int | None, window_seconds: int
+    used_percent: int,
+    remaining_percent: int,
+    resets_at: int | None,
+    window_seconds: int,
 ) -> dict:
     """The four-key window shape antigravity-quota.json stores."""
     return {
@@ -250,7 +253,9 @@ class CollectorMainTests(unittest.TestCase):
         self.addCleanup(self._tmp.cleanup)
         self.state = Path(self._tmp.name)
         self.cache = self.state / "antigravity-quota.json"
-        patcher = mock.patch.dict(os.environ, {"HERDR_PLUGIN_STATE_DIR": str(self.state)})
+        patcher = mock.patch.dict(
+            os.environ, {"HERDR_PLUGIN_STATE_DIR": str(self.state)}
+        )
         patcher.start()
         self.addCleanup(patcher.stop)
         os.environ.pop("MODEL_LANES_RENDER_CACHE", None)
@@ -284,7 +289,9 @@ class CollectorMainTests(unittest.TestCase):
         )
         self.assertEqual(list(self.state.iterdir()), [])
 
-    def test_working_session_with_new_quota_keeps_prior_cache_byte_for_byte(self) -> None:
+    def test_working_session_with_new_quota_keeps_prior_cache_byte_for_byte(
+        self,
+    ) -> None:
         before = self._seed_quota_cache()
         with mock.patch.object(collector.time, "time", return_value=self.NOW):
             rc, output, errors = self._run(json.dumps(_payload(_live_quota())).encode())
@@ -363,7 +370,8 @@ class CollectorMainTests(unittest.TestCase):
             with self.subTest(cache_exists=cache_exists):
                 before = self._seed_quota_cache() if cache_exists else None
                 with mock.patch(
-                    "antigravity_statusline.subprocess.run", wraps=collector.subprocess.run
+                    "antigravity_statusline.subprocess.run",
+                    wraps=collector.subprocess.run,
                 ) as run:
                     rc, output, errors = self._run(stdin_bytes, ["--", *argv])
 

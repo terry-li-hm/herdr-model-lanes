@@ -580,7 +580,9 @@ class AntigravityTests(unittest.TestCase):
             key: {
                 "used_percent": value.used_percent,
                 "remaining_percent": value.remaining_percent,
-                "resets_at": None if value.resets_at is None else "2023-11-14T22:13:20Z",
+                "resets_at": None
+                if value.resets_at is None
+                else "2023-11-14T22:13:20Z",
                 "window_seconds": value.window_seconds,
             }
             for key, value in {**base, **extra}.items()
@@ -612,7 +614,10 @@ class AntigravityTests(unittest.TestCase):
             "window_seconds": WEEK,
         }
         for key in (
-            "gemini_weekly", "gemini_session", "third_party_weekly", "third_party_session"
+            "gemini_weekly",
+            "gemini_session",
+            "third_party_weekly",
+            "third_party_session",
         ):
             for reset in (None, "1970-01-01T00:00:00Z", "not a timestamp"):
                 with (
