@@ -67,20 +67,28 @@ def parse_usage(payload: object) -> dict[str, dict[str, int | str | None]]:
         if pool in seen_pools or not isinstance(buckets, list):
             raise NativeCliError(_INVALID_USAGE)
         seen_pools.add(pool)
-        if not buckets:
-            continue
         candidates = {}
+        # Disabled buckets still claim their window, so duplicates fail closed.
+        seen_windows = set()
         for bucket in buckets:
             if not isinstance(bucket, dict):
                 raise NativeCliError(_INVALID_USAGE)
             window = bucket.get("window")
-            fraction = bucket.get("remaining_fraction")
+            disabled = bucket.get("disabled", False)
             if (
                 not isinstance(window, str)
                 or window not in _WINDOW_SECONDS
-                or window in candidates
+                or window in seen_windows
                 or bucket.get("id") != f"{prefix}-{window}"
-                or not isinstance(fraction, (int, float))
+                or not isinstance(disabled, bool)
+            ):
+                raise NativeCliError(_INVALID_USAGE)
+            seen_windows.add(window)
+            if disabled is True:
+                continue
+            fraction = bucket.get("remaining_fraction")
+            if (
+                not isinstance(fraction, (int, float))
                 or isinstance(fraction, bool)
                 or not 0 <= fraction <= 1
             ):
@@ -95,6 +103,8 @@ def parse_usage(payload: object) -> dict[str, dict[str, int | str | None]]:
                 "window_seconds": seconds,
             }
             candidates[window] = (fraction, seconds, normalized)
+        if not candidates:
+            continue
         _, _, tightest = min(candidates.values(), key=lambda item: (item[0], -item[1]))
         windows[pool] = tightest.copy()
         for window, (_, _, normalized) in candidates.items():

@@ -115,6 +115,116 @@ class NativeParserTests(unittest.TestCase):
                 },
             )
 
+    def test_exhausted_third_party_weekly_omits_disabled_session(self) -> None:
+        payload = _payload()
+        buckets = payload["command"]["data"]["groups"][1]["buckets"]
+        buckets[0]["remaining_fraction"] = 0
+        buckets.append(
+            {"id": "3p-5h", "window": "5h", "disabled": True, "remaining_fraction": 1}
+        )
+
+        windows = cli.parse_usage(payload)
+
+        self.assertEqual(
+            set(windows),
+            {
+                "gemini",
+                "gemini_weekly",
+                "gemini_session",
+                "third_party",
+                "third_party_weekly",
+            },
+        )
+        self.assertEqual(windows["gemini"], windows["gemini_session"])
+        self.assertEqual(windows["gemini_weekly"]["remaining_percent"], 71)
+        self.assertEqual(windows["gemini_session"]["remaining_percent"], 28)
+        self.assertEqual(windows["third_party"], windows["third_party_weekly"])
+        self.assertEqual(windows["third_party_weekly"]["remaining_percent"], 0)
+
+    def test_disabled_gemini_session_leaves_weekly_window(self) -> None:
+        payload = _payload()
+        buckets = payload["command"]["data"]["groups"][0]["buckets"]
+        buckets[1] = {"id": "gemini-5h", "window": "5h", "disabled": True}
+
+        windows = cli.parse_usage(payload)
+
+        self.assertNotIn("gemini_session", windows)
+        self.assertEqual(windows["gemini"], windows["gemini_weekly"])
+        self.assertEqual(windows["gemini_weekly"]["remaining_percent"], 71)
+
+    def test_all_disabled_buckets_omit_pool_and_require_an_enabled_pool(self) -> None:
+        payload = _payload()
+        gemini, third_party = payload["command"]["data"]["groups"]
+        gemini["buckets"] = [
+            {"id": "gemini-weekly", "window": "weekly", "disabled": True},
+            {"id": "gemini-5h", "window": "5h", "disabled": True},
+        ]
+
+        windows = cli.parse_usage(payload)
+
+        self.assertEqual(set(windows), {"third_party", "third_party_weekly"})
+        self.assertEqual(windows["third_party"], windows["third_party_weekly"])
+        self.assertEqual(windows["third_party_weekly"]["remaining_percent"], 63)
+        third_party["buckets"] = [
+            {"id": "3p-weekly", "window": "weekly", "disabled": True}
+        ]
+        with self.assertRaises(cli.NativeCliError):
+            cli.parse_usage(payload)
+
+    def test_non_bool_disabled_flag_fails_closed(self) -> None:
+        for disabled in ("true", 1, None):
+            with self.subTest(disabled=disabled):
+                payload = _payload()
+                session = payload["command"]["data"]["groups"][0]["buckets"][1]
+                session["disabled"] = disabled
+                with self.assertRaises(cli.NativeCliError):
+                    cli.parse_usage(payload)
+
+    def test_disabled_buckets_still_count_as_duplicate_windows(self) -> None:
+        for first_disabled, second_disabled in (
+            (False, True),
+            (True, False),
+            (True, True),
+        ):
+            with self.subTest(disabled_flags=(first_disabled, second_disabled)):
+                payload = _payload()
+                buckets = payload["command"]["data"]["groups"][0]["buckets"]
+                session = buckets[1]
+                session["disabled"] = first_disabled
+                buckets.append({**session, "disabled": second_disabled})
+                with self.assertRaises(cli.NativeCliError):
+                    cli.parse_usage(payload)
+
+    def test_disabled_bucket_still_requires_valid_window_and_id(self) -> None:
+        for field, value in (("window", []), ("window", "yearly"), ("id", "3p-5h")):
+            with self.subTest(field=field, value=value):
+                payload = _payload()
+                session = payload["command"]["data"]["groups"][0]["buckets"][1]
+                session.update({"disabled": True, field: value})
+                with self.assertRaises(cli.NativeCliError):
+                    cli.parse_usage(payload)
+
+    def test_explicitly_enabled_buckets_match_omitted_disabled_flags(self) -> None:
+        payload = _payload()
+        expected = cli.parse_usage(payload)
+        for group in payload["command"]["data"]["groups"]:
+            for bucket in group["buckets"]:
+                bucket["disabled"] = False
+        self.assertEqual(cli.parse_usage(payload), expected)
+
+    def test_enabled_bucket_requires_reset_even_when_full(self) -> None:
+        for flag in ({}, {"disabled": False}):
+            with self.subTest(flag=flag):
+                payload = _payload()
+                session = payload["command"]["data"]["groups"][0]["buckets"][1]
+                session.update(flag, remaining_fraction=1)
+                del session["reset_time"]
+                with self.assertRaises(cli.NativeCliError):
+                    cli.parse_usage(payload)
+                session["reset_time"] = None
+                with self.assertRaises(cli.NativeCliError):
+                    cli.parse_usage(payload)
+
     def test_invalid_bucket_fails_the_entire_reading(self) -> None:
         for field, invalid in (
             ("remaining_fraction", True),
