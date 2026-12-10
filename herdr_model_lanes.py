@@ -165,6 +165,9 @@ SURPLUS_HEALTH = 2.0
 SURPLUS_RESET_WINDOW_SECS = 48 * 3_600
 PLANNING_HEALTH_FLOOR = 0.95
 ANTIGRAVITY_WEEKLY_RESERVE_FLOOR = 20
+CREDIT_ROW_NAME = "claude_credit"
+CREDIT_ROW_LABEL = "Claude API credit (Cr)"
+CREDIT_SURPLUS_MIN_LEFT_PERCENT = 10
 LANE_EXECUTABLES = {
     "claude": "claude",
     "pi": "pi",
@@ -343,6 +346,25 @@ class RefreshOutcome:
 
 
 @dataclass(frozen=True)
+class CreditPoolPaths:
+    """The three local files behind the credit row, resolved under one home."""
+
+    config: Path
+    ledger: Path
+    marker: Path
+
+
+@dataclass(frozen=True)
+class CreditPool:
+    """Prepaid Claude API credit for one cycle, estimated from local files only."""
+
+    cap_usd: float
+    left_usd: float
+    cycle_start: int
+    refill: int
+
+
+@dataclass(frozen=True)
 class UsageRow:
     """One provider's row for ``ag usage``; carries only normalized quota."""
 
@@ -353,6 +375,7 @@ class UsageRow:
     error: str | None
     reset_credits: tuple[CodexResetCredit, ...] = ()
     session_window: QuotaWindow | None = None
+    credit_pool: CreditPool | None = None
 
 
 # ---------------------------------------------------------------------------
@@ -3068,6 +3091,195 @@ def _claude_main_pace_payload(pace: ClaudeMainPace) -> dict:
     }
 
 
+# ---------------------------------------------------------------------------
+# Claude API credit: a prepaid pool estimated from local files for --plan
+# ---------------------------------------------------------------------------
+
+
+def credit_pool_paths(home: Path) -> CreditPoolPaths:
+    """Resolve the config, spend ledger, and exhaustion marker under ``home``."""
+    return CreditPoolPaths(
+        config=home / ".config" / "vivesca" / "credit.json",
+        ledger=home / ".local" / "share" / "vivesca" / "credit-spend.jsonl",
+        marker=home / ".local" / "state" / "vivesca" / "credit-exhausted.json",
+    )
+
+
+def _credit_number(value: object) -> float | None:
+    """A finite, non-bool number as a float; None for anything else."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return None
+    try:
+        number = float(value)
+    except OverflowError:
+        return None
+    return number if math.isfinite(number) else None
+
+
+def _credit_date(value: object) -> int | None:
+    """A ``YYYY-MM-DD`` calendar date as a UTC epoch; None for anything else."""
+    if not isinstance(value, str):
+        return None
+    try:
+        day = datetime.strptime(value, "%Y-%m-%d")
+    except ValueError:
+        return None
+    return int(day.replace(tzinfo=UTC).timestamp())
+
+
+def _credit_ledger_ts(value: object) -> int | None:
+    """A ledger ``ts`` as a UTC epoch; None for anything but a number or ISO string.
+
+    The real ledger mixes ISO 8601 strings with Unix epoch seconds written as
+    JSON numbers, so both forms must count. A naive ISO time is taken as UTC.
+    """
+    epoch = _credit_number(value)
+    if epoch is not None:
+        return int(epoch)
+    if not isinstance(value, str):
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=UTC)
+    return int(parsed.timestamp())
+
+
+def _credit_line_cost(line: str, cycle_start: int) -> float:
+    """What one ledger line charges this cycle; 0 for every skipped line."""
+    try:
+        row = json.loads(line)
+    except (ValueError, RecursionError):
+        return 0.0
+    if not isinstance(row, dict) or row.get("fallback") is not None:
+        return 0.0
+    cost = _credit_number(row.get("cost"))
+    ts = _credit_ledger_ts(row.get("ts"))
+    if cost is None or ts is None or ts < cycle_start:
+        return 0.0
+    return cost
+
+
+def _credit_spend(path: Path, cycle_start: int) -> float | None:
+    """Sum this cycle's costs; None when the ledger exists but cannot be read.
+
+    A missing ledger is a cycle with no recorded spend, not an error.
+    """
+    total = 0.0
+    try:
+        with path.open("r", encoding="utf-8") as handle:
+            for line in handle:
+                total += _credit_line_cost(line, cycle_start)
+    except (FileNotFoundError, NotADirectoryError):
+        return 0.0
+    except (OSError, UnicodeDecodeError):
+        return None
+    return total
+
+
+def _credit_marker_present(path: Path) -> bool:
+    """True when the exhaustion marker exists; an unreadable one still counts.
+
+    ``O_NONBLOCK`` keeps a misplaced FIFO from blocking the plan; only a
+    path that cannot exist at all reads as absent.
+    """
+    try:
+        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
+    except (FileNotFoundError, NotADirectoryError):
+        return False
+    except OSError:
+        return True
+    os.close(fd)
+    return True
+
+
+def read_credit_pool(home: Path) -> CreditPool | None:
+    """Estimate the Claude API credit left this cycle from local files only.
+
+    Read-only: no network, subprocess, or key. Returns None, never raising
+    for a file problem, when the config is missing or unusable or the ledger
+    cannot be read. Dates are ``YYYY-MM-DD`` taken as midnight UTC.
+    """
+    paths = credit_pool_paths(home)
+    try:
+        document = json.loads(paths.config.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None
+    if not isinstance(document, dict):
+        return None
+    cap_usd = _credit_number(document.get("cap_usd"))
+    cycle_start = _credit_date(document.get("cycle_start"))
+    refill = _credit_date(document.get("refill"))
+    if cap_usd is None or cap_usd <= 0 or cycle_start is None or refill is None:
+        return None
+    if refill <= cycle_start:
+        return None
+    if _credit_marker_present(paths.marker):
+        # The marker outranks the ledger: nothing is left until the refill.
+        left_usd = 0.0
+    else:
+        spend = _credit_spend(paths.ledger, cycle_start)
+        if spend is None:
+            return None
+        left_usd = min(cap_usd, max(0.0, cap_usd - spend))
+    return CreditPool(cap_usd, left_usd, cycle_start, refill)
+
+
+def _planned_credit_pool() -> CreditPool | None:
+    """Read the credit estimate for ``--plan`` from the user's home.
+
+    None when the home cannot be determined, the files are missing or
+    unusable, or the reader fails; none of that may hide the provider rows.
+    """
+    try:
+        return read_credit_pool(Path.home())
+    except Exception:  # noqa: BLE001 - the credit row is additive; providers still print
+        return None
+
+
+def credit_usage_row(pool: CreditPool) -> UsageRow:
+    """The credit pool as one plan row: share of the cap beside the dollars.
+
+    The window is the cycle, so ``usage_plan_state`` applies the same
+    expired guard as every other row and ``--json`` keeps its shape.
+    """
+    remaining_percent = round(pool.left_usd / pool.cap_usd * 100)
+    window = QuotaWindow(
+        used_percent=100 - remaining_percent,
+        remaining_percent=remaining_percent,
+        resets_at=pool.refill,
+        window_seconds=pool.refill - pool.cycle_start,
+    )
+    return UsageRow(
+        CREDIT_ROW_NAME,
+        CREDIT_ROW_LABEL,
+        window,
+        stale=False,
+        error=None,
+        credit_pool=pool,
+    )
+
+
+def _format_credit_pool(pool: CreditPool, now: int) -> str:
+    """Dollars left of the cap, then time to refill, like the other rows."""
+    dollars = f"${round(pool.left_usd)} of ${round(pool.cap_usd)}"
+    return f"{CREDIT_ROW_LABEL} {dollars} · {_countdown(pool.refill, now)}"
+
+
+def _credit_plan_state(pool: CreditPool, seconds_to_refill: int) -> str:
+    """spent with nothing left; surplus near a refill with plenty left; else on_pace."""
+    if pool.left_usd <= 0:
+        return "spent"
+    if (
+        seconds_to_refill < SURPLUS_RESET_WINDOW_SECS
+        and pool.left_usd * 100 > CREDIT_SURPLUS_MIN_LEFT_PERCENT * pool.cap_usd
+    ):
+        return "surplus"
+    return "on_pace"
+
+
 def usage_plan_state(row: UsageRow, now: int) -> str:
     """Classify a quota row for read-only capacity planning."""
     window = row.window
@@ -3083,6 +3295,8 @@ def usage_plan_state(row: UsageRow, now: int) -> str:
         return "unknown"
     if window.resets_at <= now:
         return "unknown"
+    if row.credit_pool is not None:
+        return _credit_plan_state(row.credit_pool, window.resets_at - now)
     remaining = max(0, min(100, window.remaining_percent))
     if remaining > 0 and row.reset_credits:
         earliest = next(
@@ -3170,6 +3384,12 @@ def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
             rows = collect_usage(
                 args.refresh, state_dir, now, providers=set(args.providers)
             )
+    provider_rows = rows
+    if args.plan:
+        pool = _planned_credit_pool()
+        if pool is not None:
+            # After the provider rows; the exit code still counts providers only.
+            rows = [*rows, credit_usage_row(pool)]
     codex_credits = next(
         (
             _active_reset_credits(row.reset_credits, now)
@@ -3204,6 +3424,9 @@ def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
                 if session is not None:
                     provider["session_remaining_percent"] = session.remaining_percent
                     provider["session_resets_at"] = session.resets_at
+            if row.credit_pool is not None:
+                provider["remaining_usd"] = round(row.credit_pool.left_usd, 2)
+                provider["cap_usd"] = row.credit_pool.cap_usd
             if row.name == "codex":
                 provider["available_reset_credits"] = len(codex_credits)
                 provider["next_reset_credit_expires_at"] = (
@@ -3229,7 +3452,9 @@ def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
     else:
         for row in rows:
             state = usage_plan_state(row, now) if args.plan else None
-            if row.window is not None:
+            if row.credit_pool is not None:
+                line = _format_credit_pool(row.credit_pool, now)
+            elif row.window is not None:
                 line = _format_window(row.label, row.window, now, row.stale)
             elif state is not None:
                 line = f"{row.label} n/a"
@@ -3254,6 +3479,8 @@ def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
                 line += f" [{state}]"
                 if row.error:
                     line += f" ({row.error})"
+            if row.credit_pool is not None:
+                line += " (local estimate)"
             print(line)
         if codex_credits:
             expiries = ", ".join(
@@ -3264,7 +3491,7 @@ def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
             for line in _claude_main_pace_lines(pace, fable_anomaly=fable_anomaly):
                 print(line)
             print(_usage_recommendation(rows, now))
-    if all(row.window is None for row in rows):
+    if all(row.window is None for row in provider_rows):
         return 1
     return 0
 

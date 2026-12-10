@@ -4,9 +4,10 @@ import json
 import os
 import shutil
 import signal
+import socket
 import tempfile
 import unittest
-from datetime import UTC
+from datetime import UTC, datetime
 from pathlib import Path
 from unittest import mock
 
@@ -58,6 +59,11 @@ class HermeticUsageTests(unittest.TestCase):
         env = mock.patch.dict(os.environ, {"HERDR_PLUGIN_STATE_DIR": self.tmp.name})
         env.start()
         self.addCleanup(env.stop)
+        # The plan's credit row reads only this temporary home, never the real one.
+        self.home = Path(self.tmp.name) / "home"
+        home = mock.patch.object(Path, "home", return_value=self.home)
+        home.start()
+        self.addCleanup(home.stop)
         # Every provider reader is stubbed: no network, Keychain, or live quota.
         self.calls: dict[str, list[bool]] = {}
         self.commands: dict[str, list[str | None]] = {}
@@ -1834,6 +1840,453 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         self.assertTrue(
             payload["recommendation"].endswith("do not create work for quota alone")
         )
+
+
+class CreditPoolRowTests(HermeticUsageTests):
+    """``--plan`` adds one local-estimate row for the prepaid Claude API credit.
+
+    The row is built only from three files under the temporary home: the
+    config, the spend ledger, and the exhaustion marker.
+    """
+
+    LABEL = "Claude API credit (Cr)"
+
+    def setUp(self) -> None:
+        super().setUp()
+        self.home.mkdir()
+
+    @staticmethod
+    def epoch(day: str) -> int:
+        return int(datetime.strptime(day, "%Y-%m-%d").replace(tzinfo=UTC).timestamp())
+
+    @staticmethod
+    def normal_config(**overrides) -> dict:
+        """A valid config: $100 cap, cycle from 2023-11-01 to 2023-11-28 (13d1h off)."""
+        return {
+            "cap_usd": 100,
+            "cycle_start": "2023-11-01",
+            "refill": "2023-11-28",
+            **overrides,
+        }
+
+    def write_config(self, document) -> None:
+        """Write the config from a dict, or from raw text for unusable cases."""
+        path = quota.credit_pool_paths(self.home).config
+        path.parent.mkdir(parents=True, exist_ok=True)
+        text = document if isinstance(document, str) else json.dumps(document)
+        path.write_text(text, encoding="utf-8")
+
+    def write_ledger(self, *lines) -> None:
+        """Write the ledger: each dict is one JSON row, each string a raw line."""
+        path = quota.credit_pool_paths(self.home).ledger
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(
+            "".join(
+                f"{line if isinstance(line, str) else json.dumps(line)}\n"
+                for line in lines
+            ),
+            encoding="utf-8",
+        )
+
+    def write_marker(
+        self, text: str = '{"since": "2023-11-12", "refill": "2023-11-28"}'
+    ) -> None:
+        path = quota.credit_pool_paths(self.home).marker
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+
+    def run_plan(self, *argv):
+        code, out = self.run_usage(["--plan", *argv])
+        self.assertEqual(code, 0)
+        return out
+
+    def credit_line(self, out: str) -> str:
+        lines = [line for line in out.splitlines() if line.startswith(self.LABEL)]
+        self.assertEqual(len(lines), 1, out)
+        return lines[0]
+
+    def credit_provider(self) -> dict:
+        return json.loads(self.run_plan("--json"))["providers"].get("claude_credit")
+
+    def assert_row_omitted(self) -> None:
+        self.assertNotIn(self.LABEL, self.run_plan())
+        self.assertIsNone(self.credit_provider())
+
+    # -- where the files are and when the row is absent ----------------
+
+    def test_paths_resolve_through_one_home(self) -> None:
+        paths = quota.credit_pool_paths(self.home)
+
+        self.assertEqual(
+            (paths.config, paths.ledger, paths.marker),
+            (
+                self.home / ".config" / "vivesca" / "credit.json",
+                self.home / ".local" / "share" / "vivesca" / "credit-spend.jsonl",
+                self.home / ".local" / "state" / "vivesca" / "credit-exhausted.json",
+            ),
+        )
+
+    def test_no_config_omits_the_row_without_error(self) -> None:
+        self.write_ledger({"ts": "2023-11-10T12:00:00Z", "cost": 20})
+        self.write_marker()
+
+        self.assert_row_omitted()
+        self.assertIsNone(quota.read_credit_pool(self.home))
+
+    def test_unusable_config_omits_the_row(self) -> None:
+        cases = (
+            ("invalid json", '{"cap_usd": 100,'),
+            ("not an object", "[100]"),
+            ("cap is a string", self.normal_config(cap_usd="100")),
+            ("cap is a bool", self.normal_config(cap_usd=True)),
+            ("cap is not positive", self.normal_config(cap_usd=0)),
+            ("cap missing", {"cycle_start": "2023-11-01", "refill": "2023-11-28"}),
+            ("refill missing", {"cap_usd": 100, "cycle_start": "2023-11-01"}),
+            ("refill not a date", self.normal_config(refill="11/28/2023")),
+            ("cycle start not a date", self.normal_config(cycle_start=1_698_796_800)),
+            ("refill before cycle start", self.normal_config(refill="2023-10-31")),
+        )
+        for label, document in cases:
+            with self.subTest(label=label):
+                self.write_config(document)
+
+                self.assertIsNone(quota.read_credit_pool(self.home))
+                self.assert_row_omitted()
+
+    def test_unreadable_config_omits_the_row(self) -> None:
+        quota.credit_pool_paths(self.home).config.mkdir(parents=True)
+
+        self.assertIsNone(quota.read_credit_pool(self.home))
+        self.assert_row_omitted()
+
+    def test_unreadable_ledger_omits_the_row(self) -> None:
+        self.write_config(self.normal_config())
+        ledger = quota.credit_pool_paths(self.home).ledger
+        for label, make_unreadable in (
+            ("directory", lambda: ledger.mkdir()),
+            ("invalid utf-8", lambda: ledger.write_bytes(b"\xff\x00{}")),
+        ):
+            with self.subTest(label=label):
+                ledger.parent.mkdir(parents=True)
+                make_unreadable()
+
+                self.assertIsNone(quota.read_credit_pool(self.home))
+                self.assert_row_omitted()
+                shutil.rmtree(ledger.parent)
+
+    def test_missing_ledger_shows_the_whole_cap(self) -> None:
+        self.write_config(self.normal_config())
+
+        self.assertEqual(
+            self.credit_line(self.run_plan()),
+            f"{self.LABEL} $100 of $100 · 13d1h [on_pace] (local estimate)",
+        )
+
+    def test_only_plan_output_has_the_row(self) -> None:
+        self.write_config(self.normal_config())
+        self.write_ledger({"ts": "2023-11-10T12:00:00Z", "cost": 20})
+
+        _, plain = self.run_usage([])
+        _, encoded = self.run_usage(["--json"])
+
+        self.assertNotIn(self.LABEL, plain)
+        self.assertNotIn("claude_credit", json.loads(encoded)["providers"])
+
+    # -- what the row shows --------------------------------------------
+
+    def test_normal_cycle_shows_dollars_left_and_time_to_refill(self) -> None:
+        self.write_config(self.normal_config())
+        self.write_ledger(
+            {"ts": "2023-11-10T12:00:00Z", "cost": 12.4},
+            {"ts": "2023-11-13T08:30:00Z", "cost": 0.2},
+        )
+
+        out = self.run_plan()
+
+        # $87.40 left rounds to whole dollars; the refill date is 13d1h away.
+        self.assertEqual(
+            self.credit_line(out),
+            f"{self.LABEL} $87 of $100 · 13d1h [on_pace] (local estimate)",
+        )
+        # The row follows the provider rows and precedes the pace summary.
+        self.assertLess(out.index("Cursor monthly (Cu)"), out.index(self.LABEL))
+        self.assertLess(out.index(self.LABEL), out.index("Main Claude weekly"))
+        self.assertEqual(
+            self.credit_provider(),
+            {
+                "remaining_percent": 87,
+                "resets_at": self.epoch("2023-11-28"),
+                "stale": False,
+                "error": None,
+                "state": "on_pace",
+                "remaining_usd": 87.4,
+                "cap_usd": 100.0,
+            },
+        )
+
+    def test_ledger_rows_before_cycle_start_are_ignored(self) -> None:
+        self.write_config(self.normal_config(cycle_start="2023-11-10"))
+        self.write_ledger(
+            {"ts": "2023-11-09T23:59:59Z", "cost": 60},
+            {"ts": "2023-11-10T00:00:00Z", "cost": 20},
+            # 2023-11-10T01:00Z once the -05:00 offset is applied: inside the cycle.
+            {"ts": "2023-11-09T20:00:00-05:00", "cost": 5},
+        )
+
+        # 20 + 5 counted, 60 ignored: $75 left.
+        self.assertEqual(
+            self.credit_line(self.run_plan()),
+            f"{self.LABEL} $75 of $100 · 13d1h [on_pace] (local estimate)",
+        )
+
+    def test_ledger_accepts_epoch_seconds_and_iso_timestamps_together(self) -> None:
+        cycle_start = self.epoch("2023-11-10")
+        self.write_config(self.normal_config(cycle_start="2023-11-10"))
+        self.write_ledger(
+            # A numeric ts is Unix epoch seconds, int or float, and counts like an ISO one.
+            {"ts": cycle_start + 3_600, "cost": 11},
+            {"ts": float(cycle_start + 7_200), "cost": 22},
+            {"ts": "2023-11-12T12:00:00Z", "cost": 7},
+            # Before the cycle in either form: ignored.
+            {"ts": cycle_start - 1, "cost": 50},
+            {"ts": "2023-11-09T23:59:59Z", "cost": 60},
+            # A bool is not a number; non-finite numbers and other types are skipped.
+            {"ts": True, "cost": 40},
+            {"ts": float("nan"), "cost": 30},
+            {"ts": float("inf"), "cost": 20},
+            {"ts": ["2023-11-12"], "cost": 10},
+            {"ts": {"iso": "2023-11-12"}, "cost": 5},
+        )
+
+        # 11 + 22 + 7 counted: $60 left.
+        self.assertEqual(
+            self.credit_line(self.run_plan()),
+            f"{self.LABEL} $60 of $100 · 13d1h [on_pace] (local estimate)",
+        )
+
+    def test_fallback_rows_are_ignored(self) -> None:
+        self.write_config(self.normal_config())
+        self.write_ledger(
+            {"ts": "2023-11-10T12:00:00Z", "cost": 20, "fallback": "glm"},
+            {"ts": "2023-11-10T13:00:00Z", "cost": 5, "fallback": None},
+            {"ts": "2023-11-10T14:00:00Z", "cost": 7},
+        )
+
+        # Only the null and the missing fallback count: $88 left.
+        self.assertEqual(
+            self.credit_line(self.run_plan()),
+            f"{self.LABEL} $88 of $100 · 13d1h [on_pace] (local estimate)",
+        )
+
+    def test_malformed_ledger_lines_are_skipped(self) -> None:
+        self.write_config(self.normal_config())
+        self.write_ledger(
+            "not json",
+            "",
+            "[1, 2, 3]",
+            '{"ts": "2023-11-10T12:00:00Z", "cost": "20"}',
+            '{"ts": "2023-11-10T12:00:00Z", "cost": true}',
+            '{"ts": "2023-11-10T12:00:00Z", "cost": NaN}',
+            '{"ts": "yesterday", "cost": 20}',
+            '{"ts": "2023-11-10T12:00:00Z"}',
+            '{"cost": 20}',
+            {"ts": "2023-11-10T12:00:00Z", "cost": 20},
+        )
+
+        self.assertEqual(
+            self.credit_line(self.run_plan()),
+            f"{self.LABEL} $80 of $100 · 13d1h [on_pace] (local estimate)",
+        )
+
+    # -- state ----------------------------------------------------------
+
+    def test_exhaustion_marker_makes_the_row_spent(self) -> None:
+        self.write_config(self.normal_config())
+        self.write_ledger({"ts": "2023-11-10T12:00:00Z", "cost": 20})
+        for label, marker in (
+            ("readable", '{"since": "2023-11-12", "refill": "2023-11-28"}'),
+            ("unreadable json", "{not json"),
+            ("empty", ""),
+        ):
+            with self.subTest(label=label):
+                self.write_marker(marker)
+
+                self.assertEqual(
+                    self.credit_line(self.run_plan()),
+                    f"{self.LABEL} $0 of $100 · 13d1h [spent] (local estimate)",
+                )
+                provider = self.credit_provider()
+                self.assertEqual(provider["state"], "spent")
+                self.assertEqual(provider["remaining_usd"], 0.0)
+                self.assertEqual(provider["remaining_percent"], 0)
+
+    def test_nothing_left_is_spent_without_a_marker(self) -> None:
+        self.write_config(self.normal_config())
+        for label, costs in (("exactly the cap", (40, 60)), ("over the cap", (40, 70))):
+            with self.subTest(label=label):
+                self.write_ledger(
+                    *({"ts": "2023-11-10T12:00:00Z", "cost": cost} for cost in costs)
+                )
+
+                self.assertEqual(
+                    self.credit_line(self.run_plan()),
+                    f"{self.LABEL} $0 of $100 · 13d1h [spent] (local estimate)",
+                )
+
+    def test_surplus_needs_refill_soon_and_more_than_ten_percent_left(self) -> None:
+        # Refill 2023-11-16 is 1d1h away; 2023-11-17 is 2d1h, past the 48 hours.
+        cases = (
+            ("11% left, refill in 1d1h", {}, 89, "$11 of $100", "1d1h", "surplus"),
+            ("exactly 10% left", {}, 90, "$10 of $100", "1d1h", "on_pace"),
+            (
+                "50% left but refill in 2d1h",
+                {"refill": "2023-11-17"},
+                50,
+                "$50 of $100",
+                "2d1h",
+                "on_pace",
+            ),
+            ("nothing left with refill near", {}, 100, "$0 of $100", "1d1h", "spent"),
+            (
+                "$20.50 of $200 is over 10%",
+                {"cap_usd": 200},
+                179.5,
+                "$20 of $200",
+                "1d1h",
+                "surplus",
+            ),
+            (
+                "$20 of $200 is exactly 10%",
+                {"cap_usd": 200},
+                180,
+                "$20 of $200",
+                "1d1h",
+                "on_pace",
+            ),
+        )
+        for label, overrides, spent, dollars, countdown, state in cases:
+            with self.subTest(label=label):
+                config = self.normal_config(
+                    cycle_start="2023-11-10", refill="2023-11-16"
+                )
+                config.update(overrides)
+                self.write_config(config)
+                self.write_ledger({"ts": "2023-11-11T12:00:00Z", "cost": spent})
+
+                self.assertEqual(
+                    self.credit_line(self.run_plan()),
+                    f"{self.LABEL} {dollars} · {countdown} [{state}] (local estimate)",
+                )
+                self.assertEqual(self.credit_provider()["state"], state)
+
+    def test_refill_date_already_passed_is_unknown(self) -> None:
+        self.write_config(
+            self.normal_config(cycle_start="2023-10-01", refill="2023-11-01")
+        )
+
+        self.assertEqual(
+            self.credit_line(self.run_plan()),
+            f"{self.LABEL} $100 of $100 · 0m [unknown] (local estimate)",
+        )
+        self.assertEqual(self.credit_provider()["state"], "unknown")
+
+    def test_surplus_credit_row_joins_the_recommendation(self) -> None:
+        self.write_config(
+            self.normal_config(cycle_start="2023-11-10", refill="2023-11-16")
+        )
+        self.write_ledger({"ts": "2023-11-11T12:00:00Z", "cost": 50})
+
+        out = self.run_plan()
+
+        self.assertTrue(
+            out.rstrip().endswith(
+                "surplus Codex weekly (Cx), Claude API credit (Cr): work down the "
+                "ready, verifiable job list; do not create work for quota alone"
+            )
+        )
+
+    def test_spent_credit_row_does_not_drive_the_recommendation(self) -> None:
+        self.write_config(self.normal_config())
+        self.write_marker()
+        self.stub_refresh(
+            "codex", quota.CodexUsage(window(20, 80, 4 * 86_400), NOW, "pro")
+        )
+
+        out = self.run_plan()
+
+        self.assertIn(f"{self.LABEL} $0 of $100", self.credit_line(out))
+        self.assertEqual(
+            out.splitlines()[-1],
+            "no expiring surplus; route ready work normally; do not pull work "
+            "forward for quota alone",
+        )
+
+    # -- the row stays local and additive -------------------------------
+
+    def test_credit_row_reads_local_files_only(self) -> None:
+        self.write_config(self.normal_config())
+        self.write_ledger({"ts": "2023-11-10T12:00:00Z", "cost": 20})
+        self.write_marker()
+        forbidden = [
+            (quota.subprocess, "Popen"),
+            (quota.subprocess, "run"),
+            (socket, "socket"),
+            (socket, "create_connection"),
+            (quota, "query_codex"),
+            (quota, "query_claude"),
+            (quota, "_load_helper_payload"),
+            (quota, "_herdr"),
+        ]
+        with contextlib.ExitStack() as stack:
+            spies = [
+                stack.enter_context(
+                    mock.patch.object(obj, name, side_effect=AssertionError(name))
+                )
+                for obj, name in forbidden
+            ]
+            out = self.run_plan()
+            payload = json.loads(self.run_plan("--json"))
+
+        self.assertEqual(
+            self.credit_line(out),
+            f"{self.LABEL} $0 of $100 · 13d1h [spent] (local estimate)",
+        )
+        self.assertEqual(payload["providers"]["claude_credit"]["state"], "spent")
+        for spy in spies:
+            spy.assert_not_called()
+
+    def test_credit_row_keeps_the_all_providers_failed_exit_code(self) -> None:
+        self.write_config(self.normal_config())
+        for name in self.refresh_mocks:
+            self.stub_refresh(name, None, error=f"{name} unavailable")
+
+        code, out = self.run_usage(["--plan"])
+
+        self.assertEqual(code, 1)
+        self.assertEqual(
+            self.credit_line(out),
+            f"{self.LABEL} $100 of $100 · 13d1h [on_pace] (local estimate)",
+        )
+
+    def test_credit_reader_bug_keeps_plan_and_exit_code(self) -> None:
+        self.write_config(self.normal_config())
+        with mock.patch.object(
+            quota, "read_credit_pool", side_effect=RuntimeError("reader bug")
+        ):
+            out = self.run_plan()
+            payload = json.loads(self.run_plan("--json"))
+
+        self.assertIn("Codex weekly (Cx) 75%", out)
+        self.assertNotIn(self.LABEL, out)
+        self.assertNotIn("claude_credit", payload["providers"])
+
+    def test_undeterminable_home_omits_the_row(self) -> None:
+        with mock.patch.object(
+            Path,
+            "home",
+            side_effect=RuntimeError("Could not determine home directory."),
+        ):
+            self.assert_row_omitted()
 
 
 if __name__ == "__main__":
