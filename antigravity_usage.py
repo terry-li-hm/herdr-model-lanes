@@ -398,7 +398,7 @@ def fetch_quota(
                         f"quota endpoint returned HTTP {status}"
                     )
                     continue
-                body = response.read(MAX_RESPONSE_BYTES)
+                body = response.read(MAX_RESPONSE_BYTES + 1)
         except AntigravityUsageError as exc:
             last_error = exc
             continue
@@ -407,9 +407,11 @@ def fetch_quota(
                 f"quota request failed: {type(exc).__name__}"
             )
             continue
+        if len(body) > MAX_RESPONSE_BYTES:
+            raise AntigravityUsageError("quota endpoint response exceeded 1 MiB")
         try:
             document = json.loads(body)
-        except ValueError as exc:
+        except (ValueError, RecursionError) as exc:
             raise AntigravityUsageError("quota endpoint returned invalid JSON") from exc
         return parse_quota_summary(document)
     raise last_error or AntigravityUsageError("quota endpoint unreachable")

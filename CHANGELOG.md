@@ -125,6 +125,17 @@
   and falls back to an already-running local server. A cache or attempt
   file still stamped with `"source"` is treated as absent.
 
+### Fixed
+
+- Credential-boundary hardening from the August 2026 review that never
+  reached main. Every HTTP usage helper now rejects a body over 1 MiB before
+  `json.loads` and reports deeply nested JSON as invalid instead of crashing.
+  The Claude helper passes through only a 0-100 utilization and a short,
+  timezone-aware reset timestamp, and the Grok helper fully parses its
+  period-end timestamp, so neither copies an untrusted string to stdout.
+  Non-UTF-8, oversized or nested helper output now shows that lane as
+  `n/a` instead of aborting the whole refresh.
+
 ## 3.8.0 - 2026-08-25
 
 ### Added

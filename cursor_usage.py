@@ -211,14 +211,16 @@ def fetch_usage(
             status = getattr(response, "status", 200) or 200
             if status != 200:
                 raise CursorUsageError(f"usage endpoint returned HTTP {status}")
-            body = response.read(MAX_RESPONSE_BYTES)
+            body = response.read(MAX_RESPONSE_BYTES + 1)
     except CursorUsageError:
         raise
     except (OSError, TimeoutError, URLError) as exc:
         raise CursorUsageError(f"usage request failed: {type(exc).__name__}") from exc
+    if len(body) > MAX_RESPONSE_BYTES:
+        raise CursorUsageError("usage endpoint response exceeded 1 MiB")
     try:
         document = json.loads(body)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise CursorUsageError("usage endpoint returned invalid JSON") from exc
     return parse_usage_summary(document)
 

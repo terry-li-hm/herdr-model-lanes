@@ -262,14 +262,16 @@ def fetch_usages(
             status = getattr(response, "status", 200) or 200
             if status != 200:
                 raise KimiUsageError(f"usages endpoint returned HTTP {status}")
-            body = response.read(MAX_RESPONSE_BYTES)
+            body = response.read(MAX_RESPONSE_BYTES + 1)
     except KimiUsageError:
         raise
     except (OSError, TimeoutError, URLError) as exc:
         raise KimiUsageError(f"usages request failed: {type(exc).__name__}") from exc
+    if len(body) > MAX_RESPONSE_BYTES:
+        raise KimiUsageError("usages endpoint response exceeded 1 MiB")
     try:
         document = json.loads(body)
-    except ValueError as exc:
+    except (ValueError, RecursionError) as exc:
         raise KimiUsageError("usages endpoint returned invalid JSON") from exc
     return parse_usages(document)
 
