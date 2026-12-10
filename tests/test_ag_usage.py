@@ -1059,18 +1059,11 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         self.assert_pace_line(
             out, "60% used, pace +10.0 pts", "30% used, pace -20.0 pts"
         )
-        # The pace summary and crowding warning precede the recommendation.
+        # The pace summary sits between the provider rows and the recommendation.
         self.assertLess(
             out.index("Cursor monthly (Cu)"), out.index("Main Claude weekly")
         )
-        lines = out.splitlines()
-        self.assertTrue(lines[-3].startswith("Main Claude weekly pace:"))
-        self.assertEqual(
-            lines[-2],
-            "Main Claude overall (60%) caps safe spendable Fable at 54% above "
-            "the 5% overall reserve (Fable 70% raw left): keep non-Fable Opus work "
-            "off main Claude.",
-        )
+        self.assertTrue(out.splitlines()[-2].startswith("Main Claude weekly pace:"))
         self.assertTrue(
             out.rstrip().endswith(
                 "surplus Codex weekly (Cx): work down the ready, verifiable job list; "
@@ -1078,19 +1071,13 @@ class ClaudeMainPaceTests(HermeticUsageTests):
             )
         )
         self.assertNotIn("free", out.lower())
+        # High overall use with room left on Fable stays telemetry only: no
+        # crowding warning about safe spendable Fable.
+        self.assertNotIn("safe spendable Fable", out)
 
         pace = self.pace_json()
 
-        self.assertEqual(
-            set(pace),
-            {
-                "overall",
-                "fable",
-                "overall_ahead_of_fable",
-                "fable_crowded",
-                "fable_effective_remaining",
-            },
-        )
+        self.assertEqual(set(pace), {"overall", "fable", "overall_ahead_of_fable"})
         self.assertEqual(
             pace["overall"],
             {
@@ -1103,83 +1090,30 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         )
         self.assertEqual(pace["fable"]["pace_points"], -20.0)
         self.assertIs(pace["overall_ahead_of_fable"], True)
-        self.assertIs(pace["fable_crowded"], True)
-        self.assertAlmostEqual(pace["fable_effective_remaining"], 53.846153846)
 
-    def test_fable_crowding_respects_overall_reserve(self) -> None:
+    def test_high_overall_and_low_fable_pace_is_telemetry_only(self) -> None:
         resets_at = NOW + WEEK // 4  # 75% of the week elapsed.
-        cases = (
-            (
-                82,
-                54,
-                True,
-                20.0,
-                (
-                    "Main Claude overall (82%) caps safe spendable Fable at 20% above "
-                    "the 5% overall reserve (Fable 46% raw left): keep non-Fable Opus work "
-                    "off main Claude."
-                ),
-            ),
-            (
-                95,
-                54,
-                True,
-                0.0,
-                (
-                    "Main Claude overall (95%) leaves 0% safe spendable Fable above "
-                    "the 5% overall reserve (Fable 46% raw left): keep non-Fable Opus work "
-                    "off main Claude and stop Fable work."
-                ),
-            ),
-            (
-                97,
-                30,
-                True,
-                0.0,
-                (
-                    "Main Claude overall (97%) leaves 0% safe spendable Fable above "
-                    "the 5% overall reserve (Fable 70% raw left): keep non-Fable Opus work "
-                    "off main Claude and stop Fable work."
-                ),
-            ),
-            (36, 22, False, 78.0, None),
-            (69, 60, False, 40.0, None),  # Overall remaining equals the threshold.
-            (97, 100, False, 0.0, None),
-        )
-        for overall, fable, crowded, effective, warning in cases:
+        for overall, fable in ((82, 54), (95, 54), (97, 30)):
             with self.subTest(overall=overall, fable=fable):
                 self.seed(overall=overall, fable=fable, resets_at=resets_at)
                 pace = quota.read_claude_main_pace(self.state, NOW)
 
                 self.assertIs(pace.comparable, True)
-                self.assertIs(pace.overall_ahead_of_fable, overall > fable)
-                self.assertIs(pace.fable_crowded, crowded)
-                self.assertEqual(pace.fable_effective_remaining, effective)
-                summary = (
-                    f"Main Claude weekly pace: overall {overall}% used, "
-                    f"pace {overall - 75:+.1f} pts; Fable {fable}% used, "
-                    f"pace {fable - 75:+.1f} pts"
-                )
-                expected = [summary]
-                if warning is not None:
-                    expected.append(warning)
-                lines = quota._claude_main_pace_lines(pace)
-                self.assertEqual(lines, expected)
-                self.assertNotIn("Fable is lagging", "\n".join(lines))
-
-                payload = quota._claude_main_pace_payload(pace)
+                self.assertIs(pace.overall_ahead_of_fable, True)
                 self.assertEqual(
-                    set(payload),
-                    {
-                        "overall",
-                        "fable",
-                        "overall_ahead_of_fable",
-                        "fable_crowded",
-                        "fable_effective_remaining",
-                    },
+                    quota._claude_main_pace_lines(pace),
+                    [
+                        (
+                            f"Main Claude weekly pace: overall {overall}% used, "
+                            f"pace {overall - 75:+.1f} pts; Fable {fable}% used, "
+                            f"pace {fable - 75:+.1f} pts"
+                        ),
+                    ],
                 )
-                self.assertIs(payload["fable_crowded"], crowded)
-                self.assertEqual(payload["fable_effective_remaining"], effective)
+                self.assertEqual(
+                    set(quota._claude_main_pace_payload(pace)),
+                    {"overall", "fable", "overall_ahead_of_fable"},
+                )
 
     def test_elapsed_percent_is_measured_at_observation_not_now(self) -> None:
         # Observed an hour ago with exactly half the week elapsed then. Measuring
@@ -1202,15 +1136,11 @@ class ClaudeMainPaceTests(HermeticUsageTests):
     def test_each_side_is_independently_useful(self) -> None:
         self.seed(overall=40)
 
-        out = self.run_plan()
-        self.assert_pace_line(out, "40% used, pace -10.0 pts", "n/a")
-        self.assertNotIn("safe spendable Fable", out)
+        self.assert_pace_line(self.run_plan(), "40% used, pace -10.0 pts", "n/a")
         pace = self.pace_json()
         self.assertIsNotNone(pace["overall"])
         self.assertIsNone(pace["fable"])
         self.assertIsNone(pace["overall_ahead_of_fable"])
-        self.assertIsNone(pace["fable_crowded"])
-        self.assertIsNone(pace["fable_effective_remaining"])
         self.assertFalse(quota.read_claude_main_pace(self.state, NOW).comparable)
 
         self.seed(fable=20, clear=True)
@@ -1218,13 +1148,10 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         out = self.run_plan()
         self.assert_pace_line(out, "n/a", "20% used, pace -30.0 pts")
         self.assertNotIn("ahead of Fable", out)
-        self.assertNotIn("safe spendable Fable", out)
         pace = self.pace_json()
         self.assertIsNone(pace["overall"])
         self.assertEqual(pace["fable"]["utilization"], 20.0)
         self.assertIsNone(pace["overall_ahead_of_fable"])
-        self.assertIsNone(pace["fable_crowded"])
-        self.assertEqual(pace["fable_effective_remaining"], 80.0)
         self.assertFalse(quota.read_claude_main_pace(self.state, NOW).comparable)
 
     def test_equal_utilization_is_not_ahead(self) -> None:
@@ -1252,13 +1179,10 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         self.assertIsNotNone(pace["overall"])
         self.assertIsNotNone(pace["fable"])
         self.assertIsNone(pace["overall_ahead_of_fable"])
-        self.assertIsNone(pace["fable_crowded"])
-        self.assertEqual(pace["fable_effective_remaining"], 70.0)
         self.assertFalse(quota.read_claude_main_pace(self.state, NOW).comparable)
         out = self.run_plan()
         self.assertIn("Main Claude weekly pace:", out)
         self.assertNotIn("ahead of Fable", out)
-        self.assertNotIn("safe spendable Fable", out)
 
     def test_utilization_comparison_uses_unrounded_values(self) -> None:
         self.seed(overall=35.0000001, fable=35)
@@ -1333,8 +1257,6 @@ class ClaudeMainPaceTests(HermeticUsageTests):
                 "overall": None,
                 "fable": None,
                 "overall_ahead_of_fable": None,
-                "fable_crowded": None,
-                "fable_effective_remaining": None,
             },
         )
         self.assert_pace_line(self.run_plan(), "n/a", "n/a")
@@ -1646,8 +1568,6 @@ class ClaudeMainPaceTests(HermeticUsageTests):
                 "overall": None,
                 "fable": None,
                 "overall_ahead_of_fable": None,
-                "fable_crowded": None,
-                "fable_effective_remaining": None,
             },
         )
 
@@ -1776,11 +1696,6 @@ class ClaudeMainPaceTests(HermeticUsageTests):
                     "Fable 30% used, pace -20.0 pts"
                 ),
                 "Fable burn anomaly: +12.0 pts vs 0.0 pts local (+12.0 pts unexplained, 2h15m ago)",
-                (
-                    "Main Claude overall (60%) caps safe spendable Fable at 54% above "
-                    "the 5% overall reserve (Fable 70% raw left): keep non-Fable Opus work "
-                    "off main Claude."
-                ),
             ],
         )
         self.assertTrue(lines[-1].endswith("do not create work for quota alone"))
@@ -1789,18 +1704,10 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         self.assertEqual(
             payload["fable_anomaly"], {**snapshot, "age_seconds": 2 * 3_600 + 15 * 60}
         )
-        pace = payload["claude_main_pace"]
         self.assertEqual(
-            set(pace),
-            {
-                "overall",
-                "fable",
-                "overall_ahead_of_fable",
-                "fable_crowded",
-                "fable_effective_remaining",
-            },
+            set(payload["claude_main_pace"]),
+            {"overall", "fable", "overall_ahead_of_fable"},
         )
-        self.assertIs(pace["fable_crowded"], True)
 
     def test_plan_anomaly_age_and_reset_jitter_boundaries(self) -> None:
         self.seed(overall=60, fable=30)
