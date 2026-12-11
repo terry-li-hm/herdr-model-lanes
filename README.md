@@ -265,6 +265,15 @@ when unset. Install it as a symlink so updates are picked up:
 ln -s "$PWD/bin/ag" ~/.local/bin/ag
 ```
 
+`ag cockpit` plans a fresh launch from local quota caches and can be bound
+to Command-T in Herdr. It keeps Antigravity Ultra first. At or below Ultra's 20% weekly
+reserve, it chooses `agy --vivesca-profile=pro` before Opus only if
+`antigravity-pro-quota.json` is fresh and shows more than 20% weekly and
+positive five-hour headroom. If Pro is unsuitable, or only Ultra's five-hour
+window is exhausted, the existing Opus fallback applies. `--dry-run` and
+`--json` show the plan without launching; there is no live quota refresh or
+change to running tabs.
+
 `ag usage` prints one row per configured provider (Codex, Claude, Grok, GLM,
 Antigravity, Kimi Code, Cursor) with remaining percentage and reset
 countdown, reusing the same cached readers. Human-readable rows spell out

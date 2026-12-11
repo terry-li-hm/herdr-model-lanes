@@ -2,6 +2,7 @@ import contextlib
 import io
 import json
 import os
+import socket
 import subprocess
 import sys
 import tempfile
@@ -15,6 +16,8 @@ import herdr_model_lanes as quota
 NOW = 1_700_000_000
 WEEKLY_RESET = NOW + 86_400
 SESSION_RESET = NOW + 3_600
+PRO_COMMAND = ("agy", "--vivesca-profile=pro")
+PRO_REASON = "spillover_weekly_floor_to_pro"
 OPUS_COMMAND = (
     "claude",
     "--dangerously-skip-permissions",
@@ -76,6 +79,7 @@ class CockpitTests(unittest.TestCase):
         self.home.mkdir()
         self.profile = self.home / ".claude-account6"
         self.ag_path = self.state / "antigravity-quota.json"
+        self.pro_path = self.state / "antigravity-pro-quota.json"
         self.claude_path = (
             self.state / "profiles" / ".claude-account6" / "claude-statusline.json"
         )
@@ -99,12 +103,12 @@ class CockpitTests(unittest.TestCase):
         )
         self.addCleanup(self.enterContext(blocker).assert_not_called)
 
-    def decide(self, lane, reason):
+    def decide(self, lane, reason, *, neon_command=("agy",)):
         plan = cockpit.decide_cockpit_launch(self.state, now=NOW, home_dir=self.home)
         self.assertEqual((plan.lane, plan.reason), (lane, reason))
         if lane == "neon":
             self.assertEqual(plan.model, "gemini-4-neon-high")
-            self.assertEqual(plan.command, ("agy",))
+            self.assertEqual(plan.command, neon_command)
             self.assertEqual(plan.env_set, {"AGY_CLI_HIDE_LOGO": "1"})
             self.assertEqual(plan.env_unset, [])
         else:
@@ -395,6 +399,186 @@ class CockpitTests(unittest.TestCase):
             self.assertFalse(plan.antigravity.session_live)
         read_claude.assert_not_called()
 
+    def test_pro_cache_is_not_read_without_an_actionable_ultra_weekly_reserve(self):
+        self.profile.mkdir()
+        write_json(self.claude_path, claude_cache())
+        write_json(self.pro_path, ag_cache(weekly=100, session=100))
+        for ultra, lane, reason, cache_paths in (
+            (ag_cache(weekly=20.5, session=1), "neon", "antigravity_headroom", []),
+            (
+                ag_cache(weekly=20.5, session=0),
+                "opus",
+                "spillover_session_exhausted",
+                [self.claude_path],
+            ),
+            (
+                ag_cache(weekly=20, fetched_at=NOW + 61),
+                "neon",
+                "antigravity_stale",
+                [],
+            ),
+            (
+                {**ag_cache(weekly=20), "gemini_weekly": ag_window(20, NOW)},
+                "neon",
+                "antigravity_reset",
+                [],
+            ),
+            ({}, "neon", "antigravity_missing", []),
+        ):
+            with self.subTest(reason=reason):
+                write_json(self.ag_path, ultra)
+                with mock.patch.object(
+                    cockpit, "_read_cache_file", wraps=cockpit._read_cache_file
+                ) as read_cache:
+                    self.decide(lane, reason)
+                self.assertEqual(
+                    read_cache.call_args_list,
+                    [mock.call(path) for path in [self.ag_path, *cache_paths]],
+                )
+
+    def test_pro_precedes_eligible_opus_at_the_ultra_weekly_reserve(self):
+        self.profile.mkdir()
+        write_json(self.claude_path, claude_cache())
+        write_json(self.pro_path, ag_cache(weekly=20.5, session=0.5))
+        for weekly, session, fetched_at in (
+            (20, 91, NOW - 60),
+            (19, 0, NOW - 60),
+            (20, 91, NOW - 2 * 3_600),
+        ):
+            with self.subTest(weekly=weekly, session=session, fetched_at=fetched_at):
+                write_json(
+                    self.ag_path, ag_cache(weekly, session, fetched_at=fetched_at)
+                )
+                with mock.patch.object(
+                    cockpit, "_read_cache_file", wraps=cockpit._read_cache_file
+                ) as read_cache:
+                    plan = self.decide("neon", PRO_REASON, neon_command=PRO_COMMAND)
+                self.assertEqual(plan.antigravity.weekly_remaining, weekly)
+                self.assertEqual(plan.claude.status, "not_checked")
+                self.assertEqual(
+                    read_cache.call_args_list,
+                    [mock.call(self.ag_path), mock.call(self.pro_path)],
+                )
+
+    def test_pro_requires_fresh_snapshot_with_bounded_clock_skew(self):
+        self.profile.mkdir()
+        write_json(self.ag_path, ag_cache(weekly=20))
+        for fetched_at, eligible in (
+            (NOW - 1801, False),
+            (NOW - 1800, True),
+            (NOW + 60, True),
+            (NOW + 61, False),
+            (True, False),
+            (str(NOW), False),
+        ):
+            with self.subTest(fetched_at=fetched_at):
+                write_json(self.pro_path, ag_cache(fetched_at=fetched_at))
+                if eligible:
+                    self.decide("neon", PRO_REASON, neon_command=PRO_COMMAND)
+                else:
+                    self.decide("opus", "spillover_weekly_floor")
+
+    def test_pro_requires_both_explicit_gemini_windows(self):
+        self.profile.mkdir()
+        write_json(self.ag_path, ag_cache(weekly=20))
+        payload = ag_cache()
+        del payload["gemini"]
+        write_json(self.pro_path, payload)
+        self.decide("neon", PRO_REASON, neon_command=PRO_COMMAND)
+        for missing_keys in (
+            ("gemini_weekly",),
+            ("gemini_session",),
+            ("gemini_weekly", "gemini_session"),
+        ):
+            with self.subTest(missing_keys=missing_keys):
+                payload = ag_cache()
+                for key in missing_keys:
+                    del payload[key]
+                write_json(self.pro_path, payload)
+                self.decide("opus", "spillover_weekly_floor")
+
+    def test_pro_rejects_bad_window_lengths_percentages_and_resets(self):
+        self.profile.mkdir()
+        write_json(self.ag_path, ag_cache(weekly=20))
+        for key, changes in (
+            ("gemini_weekly", {"window_seconds": 18_000}),
+            ("gemini_session", {"window_seconds": 604_800}),
+            ("gemini_session", {"window_seconds": 18_000.5}),
+            ("gemini_session", {"remaining_percent": True}),
+            ("gemini_weekly", {"used_percent": 100}),
+            ("gemini_weekly", {"used_percent": 80, "remaining_percent": 20}),
+            ("gemini_session", {"used_percent": 100, "remaining_percent": 0}),
+            ("gemini_weekly", {"resets_at": None}),
+            ("gemini_session", {"resets_at": None}),
+            (
+                "gemini_session",
+                {"remaining_percent": 100, "used_percent": 0.5, "resets_at": None},
+            ),
+            ("gemini_session", {"resets_at": True}),
+            ("gemini_weekly", {"resets_at": NOW - 1}),
+            ("gemini_session", {"resets_at": NOW}),
+            ("gemini_weekly", ag_window(100, NOW)),
+            ("gemini_weekly", {"resets_at": NOW + 604_800 + 3_600}),
+            ("gemini_session", {"resets_at": NOW + 18_000 + 3_600}),
+        ):
+            with self.subTest(key=key, changes=changes):
+                payload = ag_cache()
+                payload[key].update(changes)
+                write_json(self.pro_path, payload)
+                self.decide("opus", "spillover_weekly_floor")
+        for key in ("gemini_weekly", "gemini_session"):
+            with self.subTest(key=key, missing_field="window_seconds"):
+                payload = ag_cache()
+                del payload[key]["window_seconds"]
+                write_json(self.pro_path, payload)
+                self.decide("opus", "spillover_weekly_floor")
+
+    def test_pro_accepts_fresh_provider_unused_buckets_without_resets(self):
+        write_json(self.ag_path, ag_cache(weekly=20))
+        for unused_keys in (
+            ("gemini_weekly",),
+            ("gemini_session",),
+            ("gemini_weekly", "gemini_session"),
+        ):
+            with self.subTest(unused_keys=unused_keys):
+                payload = ag_cache()
+                for key in unused_keys:
+                    payload[key].update(
+                        used_percent=0, remaining_percent=100, resets_at=None
+                    )
+                write_json(self.pro_path, payload)
+                self.decide("neon", PRO_REASON, neon_command=PRO_COMMAND)
+
+    def test_missing_malformed_and_wrong_source_pro_keep_opus_fallback(self):
+        self.profile.mkdir()
+        write_json(self.ag_path, ag_cache(weekly=20, session=100))
+        self.decide("opus", "spillover_weekly_floor")
+        valid = json.dumps(ag_cache())
+        for document in (
+            "{",
+            "[]",
+            json.dumps({**ag_cache(), "source": "cli-public-pro"}),
+            json.dumps({**ag_cache(), "gemini_session": False}),
+            '{"fetched_at": 0, ' + valid[1:],
+            '{"unexpected": NaN, ' + valid[1:],
+        ):
+            with self.subTest(document=document):
+                self.pro_path.write_text(document, encoding="utf-8")
+                self.decide("opus", "spillover_weekly_floor")
+
+    def test_pro_cache_refuses_symlinks_and_oversized_files(self):
+        self.profile.mkdir()
+        write_json(self.ag_path, ag_cache(weekly=20))
+        target = self.state / "target.json"
+        write_json(target, ag_cache())
+        self.pro_path.symlink_to(target)
+        self.decide("opus", "spillover_weekly_floor")
+        self.pro_path.unlink()
+        self.pro_path.write_text(
+            json.dumps(ag_cache()) + " " * (64 * 1024), encoding="utf-8"
+        )
+        self.decide("opus", "spillover_weekly_floor")
+
     def test_antigravity_spillover_triggers(self):
         self.profile.mkdir()
         write_json(self.claude_path, claude_cache())
@@ -636,6 +820,22 @@ class CockpitTests(unittest.TestCase):
         )
         self.assertEqual(base["AGY_CLI_HIDE_LOGO"], "0")
 
+    def test_exec_pro_uses_fixed_profile_and_retains_neon_environment(self):
+        write_json(self.ag_path, ag_cache(weekly=20))
+        write_json(self.pro_path, ag_cache())
+        exec_fn = mock.Mock()
+        base = {
+            "SENTINEL": "keep",
+            "ANTHROPIC_API_KEY": "keep too",
+            "AGY_CLI_HIDE_LOGO": "0",
+        }
+        original = dict(base)
+        self.assertEqual(self.command([], base_env=base, exec_fn=exec_fn), (0, "", ""))
+        exec_fn.assert_called_once_with(
+            "agy", PRO_COMMAND, {**base, "AGY_CLI_HIDE_LOGO": "1"}
+        )
+        self.assertEqual(base, original)
+
     def test_exec_opus_sanitizes_a_copy_of_base_environment(self):
         self.profile.mkdir()
         write_json(self.ag_path, ag_cache(weekly=20))
@@ -711,6 +911,49 @@ class CockpitTests(unittest.TestCase):
         self.assertEqual(len(output.splitlines()), 1)
         for text in ("neon", "antigravity_missing", "agy"):
             self.assertIn(text, output)
+        exec_fn.assert_not_called()
+
+    def test_pro_dry_run_json_and_planning_use_only_local_cache_reads(self):
+        write_json(self.ag_path, ag_cache(weekly=20))
+        write_json(self.pro_path, ag_cache())
+        exec_fn = mock.Mock(side_effect=AssertionError("exec"))
+        real_open = os.open
+
+        def open_cache(path, flags):
+            self.assertIn(path, (self.ag_path, self.pro_path))
+            self.assertEqual(flags, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            return real_open(path, flags)
+
+        # Allow only the two named cache reads, never a device or live quota probe.
+        with (
+            mock.patch.object(os, "open", side_effect=open_cache),
+            mock.patch("builtins.open", side_effect=AssertionError("file open")),
+            mock.patch.object(io, "open", side_effect=AssertionError("file open")),
+            mock.patch.object(socket, "socket", side_effect=AssertionError("network")),
+            mock.patch.object(
+                subprocess, "Popen", side_effect=AssertionError("process")
+            ),
+        ):
+            self.decide("neon", PRO_REASON, neon_command=PRO_COMMAND)
+            self.assertEqual(
+                self.command(["--dry-run"], exec_fn=exec_fn),
+                (
+                    0,
+                    f"ag cockpit: neon ({PRO_REASON}): agy --vivesca-profile=pro\n",
+                    "",
+                ),
+            )
+            for args in (["--json"], ["--dry-run", "--json"]):
+                with self.subTest(args=args):
+                    result, output, error = self.command(args, exec_fn=exec_fn)
+                    self.assertEqual((result, error), (0, ""))
+                    plan = json.loads(output)
+                    self.assertEqual(plan["reason"], PRO_REASON)
+                    self.assertEqual(plan["command"], list(PRO_COMMAND))
+                    self.assertEqual(plan["env_set"], {"AGY_CLI_HIDE_LOGO": "1"})
+                    self.assertEqual(plan["env_unset"], [])
+                    self.assertEqual(plan["antigravity"]["weekly_remaining"], 20)
+                    self.assertEqual(plan["claude"]["status"], "not_checked")
         exec_fn.assert_not_called()
 
     def test_dispatch_and_default_environment_paths(self):

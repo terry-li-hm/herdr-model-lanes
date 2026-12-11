@@ -1,4 +1,4 @@
-"""Launch Neon or spill over to Opus using only local quota caches."""
+"""Launch Neon (Ultra or Pro) or Opus using only local quota caches."""
 
 from __future__ import annotations
 
@@ -13,6 +13,7 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 
 ANTIGRAVITY_CACHE_FILENAME = "antigravity-quota.json"
+ANTIGRAVITY_PRO_CACHE_FILENAME = "antigravity-pro-quota.json"
 ANTIGRAVITY_WEEKLY_RESERVE_FLOOR = 20
 ROUTE_WINDOW_SECONDS = 604_800
 SESSION_WINDOW_SECONDS = 18_000
@@ -27,6 +28,7 @@ COCKPIT_ANTIGRAVITY_MAX_AGE_SECS = 30 * 60
 COCKPIT_MAX_AHEAD_SECS = 60
 COCKPIT_CLAUDE_WEEKLY_FLOOR = 10
 COCKPIT_NEON_COMMAND = ("agy",)
+COCKPIT_PRO_COMMAND = ("agy", "--vivesca-profile=pro")
 COCKPIT_OPUS_COMMAND = (
     "claude",
     "--dangerously-skip-permissions",
@@ -155,12 +157,32 @@ def _read_cache_file(path: Path) -> bytes | None:
     return None  # More than the cache size limit.
 
 
-def _load_cache_document(path: Path) -> dict | None:
+def _unique_cache_fields(pairs: list[tuple[str, object]]) -> dict:
+    fields = dict(pairs)
+    if len(fields) != len(pairs):
+        raise ValueError("Duplicate quota cache field")
+    return fields
+
+
+def _reject_cache_constant(value: str) -> None:
+    raise ValueError(f"Invalid JSON constant: {value}")
+
+
+def _load_cache_document(path: Path, *, strict: bool = False) -> dict | None:
     payload = _read_cache_file(path)
     if payload is None:
         return None
     try:
-        doc = json.loads(payload.decode("utf-8"))
+        text = payload.decode("utf-8")
+        # Pro is opt-in on unambiguous data; retain the other readers' behavior.
+        if strict:
+            doc = json.loads(
+                text,
+                object_pairs_hook=_unique_cache_fields,
+                parse_constant=_reject_cache_constant,
+            )
+        else:
+            doc = json.loads(text)
     except (ValueError, RecursionError):
         return None
     return doc if isinstance(doc, dict) else None
@@ -193,7 +215,7 @@ def _plausible_window_span(
 
 
 def _cockpit_antigravity_window(
-    raw: object, default_window_seconds: int
+    raw: object, default_window_seconds: int | None = None
 ) -> _CockpitAntigravityWindow:
     if not isinstance(raw, dict):
         raise TypeError("Antigravity window is not an object")
@@ -287,6 +309,41 @@ def _read_cockpit_antigravity(state_dir: Path | None, now: int) -> _CockpitAntig
     )
 
 
+def _has_cockpit_pro_headroom(state_dir: Path, now: int) -> bool:
+    doc = _load_cache_document(state_dir / ANTIGRAVITY_PRO_CACHE_FILENAME, strict=True)
+    if doc is None or doc.get("source") is not None:
+        return False
+    fetched_at = _whole_epoch(doc.get("fetched_at"))
+    if fetched_at is None or not (
+        -COCKPIT_MAX_AHEAD_SECS <= now - fetched_at <= COCKPIT_ANTIGRAVITY_MAX_AGE_SECS
+    ):
+        return False
+
+    # Require both named windows and their durations; the tightest-only field
+    # cannot establish headroom in both windows.
+    for key, seconds, reserve in (
+        ("gemini_weekly", ROUTE_WINDOW_SECONDS, ANTIGRAVITY_WEEKLY_RESERVE_FLOOR),
+        ("gemini_session", SESSION_WINDOW_SECONDS, 0),
+    ):
+        try:
+            window = _cockpit_antigravity_window(doc.get(key))
+        except (TypeError, ValueError):
+            return False
+        if (
+            window.window_seconds != seconds
+            or window.used_percent + window.remaining_percent != 100
+            or window.remaining_percent <= reserve
+        ):
+            return False
+        # Normalization permits a null reset only for a fully unused bucket.
+        reset = window.resets_at
+        if reset is not None and (
+            reset <= now or not _plausible_window_span(fetched_at, reset, seconds)
+        ):
+            return False
+    return True
+
+
 def _cockpit_claude_window(raw: object) -> tuple[float | None, int | None]:
     if isinstance(raw, dict):
         utilization = raw.get("utilization")
@@ -364,6 +421,7 @@ def decide_cockpit_launch(
         now = int(time.time())
     antigravity = _read_cockpit_antigravity(state_dir, now)
     claude = _CockpitClaude()
+    neon_command = COCKPIT_NEON_COMMAND
     if antigravity.status != "fresh":
         reason = f"antigravity_{antigravity.status}"
     else:
@@ -378,6 +436,13 @@ def decide_cockpit_launch(
         )
         if not (weekly_exhausted or session_exhausted):
             reason = "antigravity_headroom"
+        elif (
+            weekly_exhausted
+            and state_dir is not None
+            and _has_cockpit_pro_headroom(state_dir, now)
+        ):
+            reason = "spillover_weekly_floor_to_pro"
+            neon_command = COCKPIT_PRO_COMMAND
         else:
             home = Path.home() if home_dir is None else home_dir
             profile_path = home / CLAUDE_MAIN_PROFILE_DIRNAME
@@ -428,7 +493,7 @@ def decide_cockpit_launch(
         lane="neon",
         model="gemini-4-neon-high",
         reason=reason,
-        command=COCKPIT_NEON_COMMAND,
+        command=neon_command,
         env_set={"AGY_CLI_HIDE_LOGO": "1"},
         env_unset=[],
         antigravity=antigravity,
@@ -439,7 +504,7 @@ def decide_cockpit_launch(
 def _cockpit_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(
         prog="ag cockpit",
-        description="Choose Neon or Opus using only local quota caches.",
+        description="Choose Neon (Ultra or Pro) or Opus using only local quota caches.",
     )
     parser.add_argument(
         "--dry-run",
