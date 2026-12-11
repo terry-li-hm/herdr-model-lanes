@@ -5,6 +5,7 @@ import os
 import random
 import tempfile
 import unittest
+from dataclasses import replace
 from pathlib import Path
 from unittest import mock
 
@@ -989,6 +990,144 @@ class CursorTests(unittest.TestCase):
         self.assertEqual(within[0], cached)
         self.assertEqual(outside[0].monthly.remaining_percent, 90)
         query_cursor.assert_called_once()
+
+
+@mock.patch("herdr_model_lanes.refresh")
+class RouteFreshnessTests(unittest.TestCase):
+    @staticmethod
+    def balances(remaining: int) -> quota.RefreshOutcome:
+        # Every window is halfway through so the balances are directly comparable.
+        weekly = window(remaining, WEEK // 2)
+        five_hour = quota.QuotaWindow(
+            100 - remaining,
+            remaining,
+            NOW + quota.GLM_WINDOW_SECONDS // 2,
+            quota.GLM_WINDOW_SECONDS,
+        )
+        month = 31 * 86_400
+        monthly = quota.QuotaWindow(100 - remaining, remaining, NOW + month // 2, month)
+        return quota.RefreshOutcome(
+            codex=quota.CodexUsage(weekly, NOW, "pro"),
+            claude=quota.ClaudeUsage(weekly, None, None, NOW),
+            codex_stale=False,
+            claude_stale=False,
+            glm=quota.GlmUsage(five_hour, NOW),
+            grok=quota.GrokUsage(weekly, NOW),
+            antigravity=quota.AntigravityUsage(weekly, NOW),
+            kimi=quota.KimiUsage(weekly, NOW),
+            cursor=quota.CursorUsage(monthly, NOW),
+        )
+
+    def test_each_stale_high_balance_loses_to_fresh_lower_balances(
+        self, refresh: mock.Mock
+    ) -> None:
+        fresh_balances = self.balances(30)
+        high_balances = self.balances(99)
+        for provider, stale_lane, expected_pick in (
+            ("codex", "sol", "opus"),
+            ("claude", "opus", "sol"),
+            ("glm", "glm", "sol"),
+            ("grok", "grok", "sol"),
+            ("antigravity", "agy", "sol"),
+            ("kimi", "kimi", "sol"),
+            ("cursor", "cursor", "sol"),
+        ):
+            with self.subTest(provider=provider):
+                refresh.return_value = replace(
+                    fresh_balances,
+                    **{
+                        provider: getattr(high_balances, provider),
+                        f"{provider}_stale": True,
+                    },
+                )
+                spec, lane, lines = quota.resolve_route("medium", now=NOW, emit=False)
+
+                self.assertEqual(lane.name, expected_pick)
+                for candidate, line in zip(spec.lanes, lines[:-1], strict=True):
+                    if candidate.name == stale_lane:
+                        self.assertEqual(
+                            line, f"{stale_lane}: n/a ({provider} quota unavailable)"
+                        )
+                    else:
+                        self.assertTrue(
+                            line.startswith(f"{candidate.name}: 30% left,"), line
+                        )
+
+    def test_claude_source_stale_is_unavailable_even_without_refresh_flag(
+        self, refresh: mock.Mock
+    ) -> None:
+        refresh.return_value = replace(
+            self.balances(30),
+            claude=quota.ClaudeUsage(
+                window(99, WEEK // 2), None, None, NOW, source_stale=True
+            ),
+        )
+
+        _, lane, lines = quota.resolve_route("medium", now=NOW, emit=False)
+
+        self.assertEqual(lane.name, "sol")
+        self.assertEqual(lines[1], "opus: n/a (claude quota unavailable)")
+
+    def test_all_stale_uses_same_first_lane_fallback_as_no_data(
+        self, refresh: mock.Mock
+    ) -> None:
+        refresh.return_value = quota.RefreshOutcome(None, None, False, False)
+        no_data = quota.resolve_route("medium", now=NOW, emit=False)
+        refresh.return_value = replace(
+            self.balances(99),
+            codex_stale=True,
+            claude_stale=True,
+            glm_stale=True,
+            grok_stale=True,
+            antigravity_stale=True,
+            kimi_stale=True,
+            cursor_stale=True,
+        )
+
+        all_stale = quota.resolve_route("medium", now=NOW, emit=False)
+
+        self.assertEqual(no_data[1].name, "sol")
+        self.assertEqual(
+            no_data[2][-1], "pick: sol (no lane has quota data; first lane by order)"
+        )
+        self.assertEqual(all_stale, no_data)
+
+    def test_fresh_stored_sample_is_still_eligible(self, refresh: mock.Mock) -> None:
+        refresh.return_value = replace(
+            self.balances(30),
+            codex=quota.CodexUsage(window(99, WEEK // 2), NOW - 120, "pro"),
+        )
+
+        _, lane, lines = quota.resolve_route("medium", now=NOW, emit=False)
+
+        self.assertEqual(lane.name, "sol")
+        self.assertTrue(lines[0].startswith("sol: 99% left,"), lines[0])
+
+    def test_classified_override_can_choose_allowed_lane_with_stale_quota(
+        self, refresh: mock.Mock
+    ) -> None:
+        refresh.return_value = replace(self.balances(60), codex_stale=True)
+
+        _, lane, lines = quota.resolve_route(
+            "medium", now=NOW, emit=False, classified=True, lane_override="sol"
+        )
+
+        self.assertEqual(lane.name, "sol")
+        self.assertEqual(lines[0], "sol: n/a (codex quota unavailable)")
+        self.assertEqual(lines[-2], "pick: opus (first healthy lane in order)")
+        self.assertEqual(lines[-1], "override: sol (chosen by user)")
+
+    def test_classified_override_cannot_choose_disallowed_lane_with_stale_quota(
+        self, refresh: mock.Mock
+    ) -> None:
+        refresh.return_value = replace(self.balances(99), glm_stale=True)
+
+        with self.assertRaisesRegex(
+            quota.QuotaError, "lane 'glm' is not classified-ok"
+        ):
+            quota.resolve_route(
+                "medium", now=NOW, emit=False, classified=True, lane_override="glm"
+            )
 
 
 class RouteCommandTests(unittest.TestCase):

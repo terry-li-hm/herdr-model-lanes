@@ -2533,14 +2533,24 @@ def resolve_route(
         include_cursor=True,
         emit=emit,
     )
+    # Stale samples can still be displayed, but do not count as current quota.
+    codex = None if outcome.codex_stale else outcome.codex
+    claude = None if outcome.claude_stale else outcome.claude
+    if claude is not None and claude.source_stale:
+        claude = None
+    grok = None if outcome.grok_stale else outcome.grok
+    glm = None if outcome.glm_stale else outcome.glm
+    antigravity = None if outcome.antigravity_stale else outcome.antigravity
+    kimi = None if outcome.kimi_stale else outcome.kimi
+    cursor = None if outcome.cursor_stale else outcome.cursor
     quotas: dict[str, QuotaWindow | None] = {
-        "codex": outcome.codex.weekly if outcome.codex else None,
-        "claude": outcome.claude.weekly if outcome.claude else None,
-        "grok": outcome.grok.weekly if outcome.grok else None,
-        "glm": outcome.glm.five_hour if outcome.glm else None,
-        "antigravity": outcome.antigravity.gemini if outcome.antigravity else None,
-        "kimi": outcome.kimi.coding if outcome.kimi else None,
-        "cursor": outcome.cursor.monthly if outcome.cursor else None,
+        "codex": codex.weekly if codex else None,
+        "claude": claude.weekly if claude else None,
+        "grok": grok.weekly if grok else None,
+        "glm": glm.five_hour if glm else None,
+        "antigravity": antigravity.gemini if antigravity else None,
+        "kimi": kimi.coding if kimi else None,
+        "cursor": cursor.monthly if cursor else None,
     }
     lane, rationale = select_lane(class_spec, quotas, now, classified=classified)
     if lane_override:
