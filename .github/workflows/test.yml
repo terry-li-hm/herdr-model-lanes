@@ -16,12 +16,12 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python-version }}
-      - name: Install ruff
-        run: python -m pip install ruff==0.16.3
+      - name: Install test and lint tools
+        run: python -m pip install pytest==9.0.2 ruff==0.16.3
       - name: Byte-compile sources
         run: python -m py_compile herdr_model_lanes.py claude_max_usage.py
       - name: Unit tests
-        run: python -m unittest discover -s tests -v
+        run: python -m pytest
       - name: Lint
         run: ruff check herdr_model_lanes.py claude_max_usage.py tests
       - name: Format check

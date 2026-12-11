@@ -3140,10 +3140,10 @@ def _credit_date(value: object) -> int | None:
     if not isinstance(value, str):
         return None
     try:
-        day = datetime.strptime(value, "%Y-%m-%d")
+        day = datetime.strptime(value, "%Y-%m-%d").replace(tzinfo=UTC)
     except ValueError:
         return None
-    return int(day.replace(tzinfo=UTC).timestamp())
+    return int(day.timestamp())
 
 
 def _credit_ledger_ts(value: object) -> int | None:
