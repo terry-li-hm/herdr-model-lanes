@@ -99,7 +99,11 @@ def parse_usage(
             ):
                 raise NativeCliError(_INVALID_USAGE)
             seconds = _WINDOW_SECONDS[window]
-            reset = _validated_reset(bucket.get("reset_time"), fraction)
+            # The ordinary CLI can omit the reset only for unused third-party windows.
+            if pool == "third_party" and fraction == 1 and "reset_time" not in bucket:
+                reset = None
+            else:
+                reset = _validated_reset(bucket.get("reset_time"), fraction)
             remaining = round(100 * fraction)
             normalized = {
                 "used_percent": 100 - remaining,

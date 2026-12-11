@@ -21,6 +21,7 @@ WEEK_RESET = int(datetime(2030, 1, 10, tzinfo=UTC).timestamp())
 SESSION_RESET = int(datetime(2030, 1, 3, tzinfo=UTC).timestamp())
 POOLS = {"antigravity", "antigravity_claude"}
 LEGACY = quota.AntigravityUsage(quota.QuotaWindow(99, 1, WEEK_RESET), NOW)
+NATIVE_FIXTURE = Path(__file__).with_name("fixtures") / "agy-usage-native.json"
 
 
 def _payload() -> dict:
@@ -226,6 +227,25 @@ class NativeParserTests(unittest.TestCase):
                 with self.assertRaises(cli.NativeCliError):
                     cli.parse_usage(payload)
 
+    def test_missing_third_party_reset_requires_full_numeric_fraction(self) -> None:
+        for fraction in (0.5, 0.999, False, True, "1"):
+            with self.subTest(fraction=fraction):
+                payload = _payload()
+                bucket = payload["command"]["data"]["groups"][1]["buckets"][0]
+                bucket["remaining_fraction"] = fraction
+                del bucket["reset_time"]
+                with self.assertRaises(cli.NativeCliError):
+                    cli.parse_usage(payload)
+
+    def test_full_third_party_bucket_rejects_explicit_invalid_resets(self) -> None:
+        for reset in (None, False, "2030-02-30T00:00:00Z"):
+            with self.subTest(reset=reset):
+                payload = _payload()
+                bucket = payload["command"]["data"]["groups"][1]["buckets"][0]
+                bucket.update(remaining_fraction=1, reset_time=reset)
+                with self.assertRaises(cli.NativeCliError):
+                    cli.parse_usage(payload)
+
     def test_invalid_bucket_fails_the_entire_reading(self) -> None:
         for field, invalid in (
             ("remaining_fraction", True),
@@ -306,8 +326,7 @@ class ProNativeReaderTests(unittest.TestCase):
             {"id": f"3p-{window}", "window": window, "remaining_fraction": 1}
             for window in ("weekly", "5h")
         ]
-        with self.assertRaises(cli.NativeCliError):
-            cli.parse_usage(payload)
+        self.assertIsNone(cli.parse_usage(payload)["third_party"]["resets_at"])
 
         with tempfile.TemporaryDirectory() as home:
             launcher = Path(home) / ".local" / "bin" / "agy"
@@ -607,9 +626,20 @@ class LegacyNativeReaderTests(unittest.TestCase):
         self.assertFalse(cold_cache.exists())
 
     def test_native_fixture_reads_through_helper_and_query_path(self) -> None:
-        captured = (
-            Path(__file__).with_name("fixtures") / "agy-usage-native.json"
-        ).read_text(encoding="utf-8")
+        self._assert_native_fixture_usage(NATIVE_FIXTURE.read_text(encoding="utf-8"))
+
+    def test_missing_third_party_resets_keep_ordinary_usage(self) -> None:
+        payload = json.loads(NATIVE_FIXTURE.read_text(encoding="utf-8"))
+        groups = payload["command"]["data"]["groups"]
+        third_party = next(
+            group for group in groups if group["name"] == "Claude and GPT models"
+        )
+        for bucket in third_party["buckets"]:
+            del bucket["reset_time"]
+
+        self._assert_native_fixture_usage(json.dumps(payload))
+
+    def _assert_native_fixture_usage(self, captured: str) -> None:
         self._install(captured)
 
         with mock.patch("sys.stdout", new_callable=io.StringIO) as output:
