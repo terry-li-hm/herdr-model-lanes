@@ -522,7 +522,9 @@ class LegacyNativeReaderTests(unittest.TestCase):
         self.cache.write_text(json.dumps(raw), encoding="ascii")
         self.assertEqual(quota.load_antigravity_cache(self.cache), reading)
         quota._save_attempt(quota._attempt_path(self.cache), NOW)
-        self.assertEqual(quota._load_attempt(quota._attempt_path(self.cache)), NOW)
+        self.assertEqual(
+            quota._load_attempt(quota._attempt_path(self.cache)).attempted_at, NOW
+        )
         self.cache.write_text(
             json.dumps({**raw, "source": "cli-public-pro"}), encoding="ascii"
         )

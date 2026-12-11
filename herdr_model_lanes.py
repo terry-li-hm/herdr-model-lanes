@@ -1369,19 +1369,38 @@ def load_cursor_cache(path: Path) -> CursorUsage | None:
         return None
 
 
-def _load_attempt(path: Path) -> int | None:
+@dataclass(frozen=True)
+class _AttemptRecord:
+    attempted_at: int | None = None
+    unconfirmed: bool = False
+
+    def leaves_cache_stale(self, fetched_at: int | None) -> bool:
+        # Timestamp-only rows imply staleness only if newer than the cache.
+        return (
+            fetched_at is not None
+            and self.attempted_at is not None
+            and (self.unconfirmed or self.attempted_at > fetched_at)
+        )
+
+
+def _load_attempt(path: Path) -> _AttemptRecord:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         if not isinstance(raw, dict) or raw.get("source") is not None:
             # An attempt stamped by the removed selector is not ours.
-            return None
-        return int(raw["attempted_at"])
+            return _AttemptRecord()
+        return _AttemptRecord(int(raw["attempted_at"]), raw.get("failed") is True)
     except (OSError, KeyError, TypeError, ValueError):
-        return None
+        return _AttemptRecord()
 
 
-def _save_attempt(path: Path, attempted_at: int) -> None:
-    _save_json(path, {"attempted_at": attempted_at})
+def _save_attempt(path: Path, attempted_at: int, *, unconfirmed: bool = False) -> None:
+    # Record the attempt before querying so even crashes enter backoff. The
+    # on-disk failure flag covers pending attempts until a replacement is saved.
+    payload = {"attempted_at": attempted_at}
+    if unconfirmed:
+        payload["failed"] = True
+    _save_json(path, payload)
 
 
 @contextmanager
@@ -1759,37 +1778,31 @@ def _refresh_codex(
     with _cache_lock(cache_path):
         cached = load_codex_cache(cache_path)
         attempt_path = _attempt_path(cache_path)
-        attempted_at = _load_attempt(attempt_path)
+        attempt = _load_attempt(attempt_path)
         cached_reset = cached.weekly.resets_at if cached is not None else None
         if cached_reset is not None and cached_reset <= now:
             # Keep the reset boundary on disk for later calls, but neither the
             # old balance nor a pre-reset attempt counts in the new window.
             cached = None
-            if attempted_at is not None and attempted_at < cached_reset:
-                attempted_at = None
+            if attempt.attempted_at is not None and attempt.attempted_at < cached_reset:
+                attempt = _AttemptRecord()
         else:
             cached = _discard_expired(cache_path, cached, now)
-        freshness = max(
-            cached.fetched_at if cached is not None else 0,
-            attempted_at or 0,
-        )
+        fetched_at = cached.fetched_at if cached is not None else None
+        freshness = max(fetched_at or 0, attempt.attempted_at or 0)
         if not force and freshness and now - freshness < CODEX_REFRESH_INTERVAL_SECS:
-            failed_after_cache = (
-                cached is not None
-                and attempted_at is not None
-                and attempted_at > cached.fetched_at
-            )
-            return cached, failed_after_cache, None
-        _save_attempt(attempt_path, now)
+            return cached, attempt.leaves_cache_stale(fetched_at), None
+        _save_attempt(attempt_path, now, unconfirmed=True)
         try:
             usage = query_codex(now=now, codex_bin=codex_bin)
             source_reset = usage.weekly.resets_at
             if source_reset is not None and source_reset <= now:
                 raise QuotaError("Codex weekly window has already ended")
             save_codex_cache(cache_path, usage)
-            return usage, False, None
         except QuotaError as exc:
             return cached, cached is not None, str(exc)
+        _save_attempt(attempt_path, now)
+        return usage, False, None
 
 
 def _refresh_claude(
@@ -1801,38 +1814,32 @@ def _refresh_claude(
     with _cache_lock(cache_path):
         cached = load_claude_cache(cache_path)
         attempt_path = _attempt_path(cache_path)
-        attempted_at = _load_attempt(attempt_path)
+        attempt = _load_attempt(attempt_path)
         cached_reset = cached.weekly.resets_at if cached is not None else None
         if cached_reset is not None and cached_reset <= now:
             # Keep the reset boundary on disk, but neither the ended balance
             # nor a pre-reset attempt counts in the new week.
             cached = None
-            if attempted_at is not None and attempted_at < cached_reset:
-                attempted_at = None
+            if attempt.attempted_at is not None and attempt.attempted_at < cached_reset:
+                attempt = _AttemptRecord()
         else:
             cached = _discard_expired(cache_path, cached, now)
-        freshness = max(
-            cached.fetched_at if cached is not None else 0,
-            attempted_at or 0,
-        )
+        fetched_at = cached.fetched_at if cached is not None else None
+        freshness = max(fetched_at or 0, attempt.attempted_at or 0)
         if not force and freshness and now - freshness < CLAUDE_REFRESH_INTERVAL_SECS:
-            failed_after_cache = (
-                cached is not None
-                and attempted_at is not None
-                and attempted_at > cached.fetched_at
-            )
             source_stale = cached.source_stale if cached is not None else False
-            return cached, source_stale or failed_after_cache, None
-        _save_attempt(attempt_path, now)
+            return cached, source_stale or attempt.leaves_cache_stale(fetched_at), None
+        _save_attempt(attempt_path, now, unconfirmed=True)
         try:
             usage = query_claude(now=now, claude_command=claude_command)
             source_reset = usage.weekly.resets_at
             if source_reset is not None and source_reset <= now:
                 raise QuotaError("Claude weekly window has already ended")
             save_claude_cache(cache_path, usage)
-            return usage, usage.source_stale, None
         except QuotaError as exc:
             return cached, cached is not None, str(exc)
+        _save_attempt(attempt_path, now)
+        return usage, usage.source_stale, None
 
 
 def _refresh_grok(
@@ -1843,25 +1850,20 @@ def _refresh_grok(
 ) -> tuple[GrokUsage | None, bool, str | None]:
     with _cache_lock(cache_path):
         cached = _discard_expired(cache_path, load_grok_cache(cache_path), now)
-        attempted_at = _load_attempt(_attempt_path(cache_path))
-        freshness = max(
-            cached.fetched_at if cached is not None else 0,
-            attempted_at or 0,
-        )
+        attempt_path = _attempt_path(cache_path)
+        attempt = _load_attempt(attempt_path)
+        fetched_at = cached.fetched_at if cached is not None else None
+        freshness = max(fetched_at or 0, attempt.attempted_at or 0)
         if not force and freshness and now - freshness < GROK_REFRESH_INTERVAL_SECS:
-            failed_after_cache = (
-                cached is not None
-                and attempted_at is not None
-                and attempted_at > cached.fetched_at
-            )
-            return cached, failed_after_cache, None
-        _save_attempt(_attempt_path(cache_path), now)
+            return cached, attempt.leaves_cache_stale(fetched_at), None
+        _save_attempt(attempt_path, now, unconfirmed=True)
         try:
             usage = query_grok(now=now, grok_command=grok_command)
             save_grok_cache(cache_path, usage)
-            return usage, False, None
         except QuotaError as exc:
             return cached, cached is not None, str(exc)
+        _save_attempt(attempt_path, now)
+        return usage, False, None
 
 
 def _refresh_glm(
@@ -1872,25 +1874,20 @@ def _refresh_glm(
 ) -> tuple[GlmUsage | None, bool, str | None]:
     with _cache_lock(cache_path):
         cached = _discard_expired(cache_path, load_glm_cache(cache_path), now)
-        attempted_at = _load_attempt(_attempt_path(cache_path))
-        freshness = max(
-            cached.fetched_at if cached is not None else 0,
-            attempted_at or 0,
-        )
+        attempt_path = _attempt_path(cache_path)
+        attempt = _load_attempt(attempt_path)
+        fetched_at = cached.fetched_at if cached is not None else None
+        freshness = max(fetched_at or 0, attempt.attempted_at or 0)
         if not force and freshness and now - freshness < GLM_REFRESH_INTERVAL_SECS:
-            failed_after_cache = (
-                cached is not None
-                and attempted_at is not None
-                and attempted_at > cached.fetched_at
-            )
-            return cached, failed_after_cache, None
-        _save_attempt(_attempt_path(cache_path), now)
+            return cached, attempt.leaves_cache_stale(fetched_at), None
+        _save_attempt(attempt_path, now, unconfirmed=True)
         try:
             usage = query_glm(now=now, glm_command=glm_command)
             save_glm_cache(cache_path, usage)
-            return usage, False, None
         except QuotaError as exc:
             return cached, cached is not None, str(exc)
+        _save_attempt(attempt_path, now)
+        return usage, False, None
 
 
 def _refresh_antigravity(
@@ -1901,28 +1898,24 @@ def _refresh_antigravity(
 ) -> tuple[AntigravityUsage | None, bool, str | None]:
     with _cache_lock(cache_path):
         cached = _discard_expired(cache_path, load_antigravity_cache(cache_path), now)
-        attempted_at = _load_attempt(_attempt_path(cache_path))
-        freshness = max(
-            cached.fetched_at if cached is not None else 0, attempted_at or 0
-        )
+        attempt_path = _attempt_path(cache_path)
+        attempt = _load_attempt(attempt_path)
+        fetched_at = cached.fetched_at if cached is not None else None
+        freshness = max(fetched_at or 0, attempt.attempted_at or 0)
         if (
             not force
             and freshness
             and now - freshness < ANTIGRAVITY_REFRESH_INTERVAL_SECS
         ):
-            failed_after_cache = (
-                cached is not None
-                and attempted_at is not None
-                and attempted_at > cached.fetched_at
-            )
-            return cached, failed_after_cache, None
-        _save_attempt(_attempt_path(cache_path), now)
+            return cached, attempt.leaves_cache_stale(fetched_at), None
+        _save_attempt(attempt_path, now, unconfirmed=True)
         try:
             usage = query_antigravity(now=now, antigravity_command=antigravity_command)
             save_antigravity_cache(cache_path, usage)
-            return usage, False, None
         except QuotaError as exc:
             return cached, cached is not None, str(exc)
+        _save_attempt(attempt_path, now)
+        return usage, False, None
 
 
 def _refresh_kimi(
@@ -1933,25 +1926,20 @@ def _refresh_kimi(
 ) -> tuple[KimiUsage | None, bool, str | None]:
     with _cache_lock(cache_path):
         cached = _discard_expired(cache_path, load_kimi_cache(cache_path), now)
-        attempted_at = _load_attempt(_attempt_path(cache_path))
-        freshness = max(
-            cached.fetched_at if cached is not None else 0,
-            attempted_at or 0,
-        )
+        attempt_path = _attempt_path(cache_path)
+        attempt = _load_attempt(attempt_path)
+        fetched_at = cached.fetched_at if cached is not None else None
+        freshness = max(fetched_at or 0, attempt.attempted_at or 0)
         if not force and freshness and now - freshness < KIMI_REFRESH_INTERVAL_SECS:
-            failed_after_cache = (
-                cached is not None
-                and attempted_at is not None
-                and attempted_at > cached.fetched_at
-            )
-            return cached, failed_after_cache, None
-        _save_attempt(_attempt_path(cache_path), now)
+            return cached, attempt.leaves_cache_stale(fetched_at), None
+        _save_attempt(attempt_path, now, unconfirmed=True)
         try:
             usage = query_kimi(now=now, kimi_command=kimi_command)
             save_kimi_cache(cache_path, usage)
-            return usage, False, None
         except QuotaError as exc:
             return cached, cached is not None, str(exc)
+        _save_attempt(attempt_path, now)
+        return usage, False, None
 
 
 def _refresh_cursor(
@@ -1962,25 +1950,20 @@ def _refresh_cursor(
 ) -> tuple[CursorUsage | None, bool, str | None]:
     with _cache_lock(cache_path):
         cached = _discard_expired(cache_path, load_cursor_cache(cache_path), now)
-        attempted_at = _load_attempt(_attempt_path(cache_path))
-        freshness = max(
-            cached.fetched_at if cached is not None else 0,
-            attempted_at or 0,
-        )
+        attempt_path = _attempt_path(cache_path)
+        attempt = _load_attempt(attempt_path)
+        fetched_at = cached.fetched_at if cached is not None else None
+        freshness = max(fetched_at or 0, attempt.attempted_at or 0)
         if not force and freshness and now - freshness < CURSOR_REFRESH_INTERVAL_SECS:
-            failed_after_cache = (
-                cached is not None
-                and attempted_at is not None
-                and attempted_at > cached.fetched_at
-            )
-            return cached, failed_after_cache, None
-        _save_attempt(_attempt_path(cache_path), now)
+            return cached, attempt.leaves_cache_stale(fetched_at), None
+        _save_attempt(attempt_path, now, unconfirmed=True)
         try:
             usage = query_cursor(now=now, cursor_command=cursor_command)
             save_cursor_cache(cache_path, usage)
-            return usage, False, None
         except QuotaError as exc:
             return cached, cached is not None, str(exc)
+        _save_attempt(attempt_path, now)
+        return usage, False, None
 
 
 def state_dir_from_env() -> Path | None:

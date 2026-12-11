@@ -1407,6 +1407,195 @@ class BackoffTests(unittest.TestCase):
         query_claude.assert_called_once()
 
 
+class RefreshAttemptResultTests(unittest.TestCase):
+    def test_same_second_interrupted_retry_preserves_stale_fallback(self) -> None:
+        reading = quota.CodexUsage(window(40, 60, 604_800), NOW, "pro")
+        replacement = replace(reading, weekly=window(50, 50, 604_800))
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(
+                quota,
+                "query_codex",
+                side_effect=[
+                    reading,
+                    quota.QuotaError("offline"),
+                    KeyboardInterrupt(),
+                    replacement,
+                ],
+            ) as source,
+        ):
+            cache = Path(directory) / quota.CODEX_CACHE_FILENAME
+            quota._refresh_codex(True, cache, NOW, "unused")
+            self.assertEqual(
+                quota._refresh_codex(True, cache, NOW, "unused"),
+                (reading, True, "offline"),
+            )
+            with self.assertRaises(KeyboardInterrupt):
+                quota._refresh_codex(True, cache, NOW, "unused")
+
+            waited = quota._refresh_codex(False, cache, NOW + 1, "unused")
+            self.assertEqual(source.call_count, 3)
+            self.assertEqual(waited, (reading, True, None))
+            self.assertEqual(
+                quota._refresh_codex(True, cache, NOW, "unused"),
+                (replacement, False, None),
+            )
+            self.assertEqual(
+                quota._refresh_codex(False, cache, NOW + 1, "unused"),
+                (replacement, False, None),
+            )
+            self.assertEqual(source.call_count, 4)
+
+    def test_interrupted_cache_write_does_not_confirm_refresh(self) -> None:
+        reading = quota.CodexUsage(window(40, 60, 604_800), NOW, "pro")
+        replacement = replace(reading, weekly=window(50, 50, 604_800))
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(quota, "query_codex", return_value=replacement) as source,
+        ):
+            cache = Path(directory) / quota.CODEX_CACHE_FILENAME
+            quota.save_codex_cache(cache, reading)
+            with (
+                mock.patch.object(
+                    quota, "save_codex_cache", side_effect=KeyboardInterrupt
+                ),
+                self.assertRaises(KeyboardInterrupt),
+            ):
+                quota._refresh_codex(True, cache, NOW, "unused")
+
+            waited = quota._refresh_codex(False, cache, NOW + 1, "unused")
+            source.assert_called_once()
+            self.assertEqual(waited, (reading, True, None))
+
+    def test_same_second_failure_stays_stale_until_forced_recovery(self) -> None:
+        weekly = window(40, 60, 604_800)
+        readings = {
+            "codex": quota.CodexUsage(weekly, NOW, "pro"),
+            "claude": quota.ClaudeUsage(weekly, None, None, NOW),
+            "grok": quota.GrokUsage(weekly, NOW),
+            "glm": quota.GlmUsage(
+                quota.QuotaWindow(40, 60, NOW + 10_000, quota.GLM_WINDOW_SECONDS), NOW
+            ),
+            "antigravity": quota.AntigravityUsage(weekly, NOW),
+            "kimi": quota.KimiUsage(weekly, NOW),
+            "cursor": quota.CursorUsage(weekly, NOW),
+        }
+        for provider, reading in readings.items():
+            with (
+                self.subTest(provider=provider),
+                tempfile.TemporaryDirectory() as directory,
+                mock.patch.object(
+                    quota,
+                    f"query_{provider}",
+                    side_effect=[reading, quota.QuotaError("fixture offline"), reading],
+                ) as source,
+            ):
+                cache = Path(directory) / f"{provider}.json"
+                refresh = getattr(quota, f"_refresh_{provider}")
+                interval = getattr(quota, f"{provider.upper()}_REFRESH_INTERVAL_SECS")
+                self.assertEqual(
+                    refresh(True, cache, NOW, None), (reading, False, None)
+                )
+                self.assertEqual(
+                    refresh(False, cache, NOW, None), (reading, False, None)
+                )
+                self.assertEqual(
+                    refresh(True, cache, NOW, None), (reading, True, "fixture offline")
+                )
+                at_start = refresh(False, cache, NOW, None)
+                at_end = refresh(False, cache, NOW + interval - 1, None)
+                self.assertEqual(source.call_count, 2)
+                self.assertEqual(at_start, (reading, True, None))
+                self.assertEqual(at_end, (reading, True, None))
+                self.assertEqual(
+                    refresh(True, cache, NOW, None), (reading, False, None)
+                )
+                self.assertEqual(
+                    refresh(False, cache, NOW + 1, None), (reading, False, None)
+                )
+                self.assertEqual(source.call_count, 3)
+
+    def test_success_on_another_provider_does_not_clear_failure(self) -> None:
+        weekly = window(40, 60, 604_800)
+        codex_reading = quota.CodexUsage(weekly, NOW, "pro")
+        grok_reading = quota.GrokUsage(weekly, NOW)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(
+                quota,
+                "query_codex",
+                side_effect=[codex_reading, quota.QuotaError("offline")],
+            ) as codex_source,
+            mock.patch.object(
+                quota, "query_grok", return_value=grok_reading
+            ) as grok_source,
+        ):
+            codex_cache = Path(directory) / quota.CODEX_CACHE_FILENAME
+            grok_cache = Path(directory) / quota.GROK_CACHE_FILENAME
+            quota._refresh_codex(True, codex_cache, NOW, "unused")
+            quota._refresh_codex(True, codex_cache, NOW, "unused")
+            quota._refresh_grok(True, grok_cache, NOW, None)
+
+            self.assertEqual(
+                quota._refresh_grok(False, grok_cache, NOW + 1, None),
+                (grok_reading, False, None),
+            )
+            self.assertEqual(
+                quota._refresh_codex(False, codex_cache, NOW + 1, "unused"),
+                (codex_reading, True, None),
+            )
+            grok_source.assert_called_once()
+            self.assertEqual(codex_source.call_count, 2)
+
+    def test_timestamp_only_attempt_uses_strict_order_for_staleness(self) -> None:
+        reading = quota.CodexUsage(window(40, 60, 604_800), NOW, "pro")
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(quota, "query_codex") as source,
+        ):
+            cache = Path(directory) / quota.CODEX_CACHE_FILENAME
+            quota.save_codex_cache(cache, reading)
+            attempt = quota._attempt_path(cache)
+            for attempted_at, stale in (
+                (NOW - 1, False),
+                (NOW, False),
+                (NOW + 1, True),
+            ):
+                with self.subTest(attempted_at=attempted_at):
+                    attempt.write_text(
+                        json.dumps({"attempted_at": attempted_at}), encoding="utf-8"
+                    )
+                    self.assertEqual(
+                        quota._load_attempt(attempt).attempted_at, attempted_at
+                    )
+                    self.assertEqual(
+                        quota._refresh_codex(False, cache, NOW + 2, "unused"),
+                        (reading, stale, None),
+                    )
+            source.assert_not_called()
+
+    def test_selector_stamped_attempt_does_not_throttle_refresh(self) -> None:
+        reading = quota.AntigravityUsage(window(40, 60, 604_800), NOW)
+        with (
+            tempfile.TemporaryDirectory() as directory,
+            mock.patch.object(
+                quota, "query_antigravity", return_value=reading
+            ) as source,
+        ):
+            cache = Path(directory) / quota.ANTIGRAVITY_CACHE_FILENAME
+            attempt = quota._attempt_path(cache)
+            attempt.write_text(
+                json.dumps({"attempted_at": NOW, "source": "cli-public-pro"}),
+                encoding="utf-8",
+            )
+            self.assertIsNone(quota._load_attempt(attempt).attempted_at)
+            self.assertEqual(
+                quota._refresh_antigravity(False, cache, NOW, None),
+                (reading, False, None),
+            )
+            source.assert_called_once()
+
+
 class LockTests(unittest.TestCase):
     def test_concurrent_writers_do_not_corrupt_cache(self) -> None:
         with tempfile.TemporaryDirectory() as directory:
