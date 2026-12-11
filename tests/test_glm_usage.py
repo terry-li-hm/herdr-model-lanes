@@ -284,6 +284,94 @@ class RealmBindingTests(unittest.TestCase):
 
 
 class ParsingTests(unittest.TestCase):
+    def test_idle_five_hour_window_has_full_quota_without_reset(self) -> None:
+        payload = {
+            "success": True,
+            "data": {
+                "limits": [
+                    {"type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 0}
+                ]
+            },
+        }
+
+        self.assertEqual(
+            helper.parse_quota(payload),
+            {
+                "five_hour": {
+                    "used_percent": 0,
+                    "remaining_percent": 100,
+                    "resets_at": None,
+                }
+            },
+        )
+
+    def test_unrelated_untimed_windows_do_not_mask_idle_five_hour_quota(self) -> None:
+        payload = {
+            "success": True,
+            "data": {
+                "limits": [
+                    {"type": "TIME_LIMIT", "percentage": 0},
+                    {"type": "TOKENS_LIMIT", "unit": 3, "number": 24, "percentage": 30},
+                    {
+                        "type": "TOKENS_LIMIT",
+                        "unit": 3.0,
+                        "number": 5.0,
+                        "percentage": 0.0,
+                        "nextResetTime": None,
+                    },
+                ]
+            },
+        }
+
+        self.assertEqual(
+            helper.parse_quota(payload),
+            {
+                "five_hour": {
+                    "used_percent": 0,
+                    "remaining_percent": 100,
+                    "resets_at": None,
+                }
+            },
+        )
+
+    def test_untimed_token_window_requires_explicit_numeric_five_hours_and_zero(
+        self,
+    ) -> None:
+        invalid_rows = (
+            {"percentage": 0},
+            {"unit": "3", "number": 5, "percentage": 0},
+            {"unit": 3, "number": "5", "percentage": 0},
+            {"unit": 3, "number": 24, "percentage": 0},
+            {"unit": 3, "number": 5, "percentage": False},
+            {"unit": 3, "number": 5, "percentage": "0"},
+            {"unit": 3, "number": 5, "percentage": 0.1},
+            {"unit": 3, "number": 5, "usage": 0, "remaining": 100},
+        )
+        for row in invalid_rows:
+            payload = {
+                "success": True,
+                "data": {"limits": [{"type": "TOKENS_LIMIT", **row}]},
+            }
+            with self.subTest(row=row), self.assertRaises(helper.GlmUsageError):
+                helper.parse_quota(payload)
+
+    def test_malformed_reset_is_not_treated_as_an_absent_reset(self) -> None:
+        idle = {"type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 0}
+        for reset in (False, "1787356800000", {}, float("inf"), float("nan")):
+            payload = {
+                "success": True,
+                "data": {"limits": [{**idle, "nextResetTime": reset}]},
+            }
+            with self.subTest(reset=reset), self.assertRaises(helper.GlmUsageError):
+                helper.parse_quota(payload)
+
+    def test_ambiguous_untimed_token_windows_are_rejected(self) -> None:
+        idle = {"type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 0}
+        for other in (idle, {**idle, "percentage": 30}, {"type": "TOKENS_LIMIT"}):
+            payload = {"success": True, "data": {"limits": [idle, other]}}
+            with self.subTest(other=other), self.assertRaises(helper.GlmUsageError):
+                helper.parse_quota(payload)
+
     def test_healthy_fixture_normalizes_five_hour_window(self) -> None:
         payload = json.loads(
             (FIXTURES / "quota-healthy.json").read_text(encoding="utf-8")
@@ -334,11 +422,118 @@ class ParsingTests(unittest.TestCase):
         self.assertEqual(window["five_hour"]["used_percent"], 25)
         self.assertEqual(window["five_hour"]["remaining_percent"], 75)
 
-    def test_nearest_next_reset_time_wins(self) -> None:
+    def test_identified_five_hour_window_wins_over_timed_day_in_either_order(
+        self,
+    ) -> None:
+        idle = {"type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 0}
+        day = {
+            "type": "TOKENS_LIMIT",
+            "unit": 3,
+            "number": 24,
+            "percentage": 73,
+            "nextResetTime": 2_000_000_000_000,
+        }
+        timed = {**idle, "percentage": 40, "nextResetTime": 2_000_000_001_000}
+        for five_hour, expected in (
+            (idle, {"used_percent": 0, "remaining_percent": 100, "resets_at": None}),
+            (
+                timed,
+                {
+                    "used_percent": 40,
+                    "remaining_percent": 60,
+                    "resets_at": 2_000_000_001,
+                },
+            ),
+        ):
+            for limits in ([five_hour, day], [day, five_hour]):
+                with self.subTest(limits=limits):
+                    payload = {"success": True, "data": {"limits": limits}}
+                    self.assertEqual(helper.parse_quota(payload)["five_hour"], expected)
+
+    def test_timed_five_hour_window_wins_over_untimed_candidates(self) -> None:
+        idle = {"type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 0}
+        timed = {**idle, "percentage": 40, "nextResetTime": 2_000_000_000_000}
+        payload = {
+            "success": True,
+            "data": {"limits": [idle, {"type": "TOKENS_LIMIT"}, timed]},
+        }
+
+        self.assertEqual(
+            helper.parse_quota(payload)["five_hour"],
+            {"used_percent": 40, "remaining_percent": 60, "resets_at": 2_000_000_000},
+        )
+
+    def test_other_clocks_cannot_rescue_malformed_five_hour_window(self) -> None:
+        idle = {"type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 0}
+        legacy = {
+            "type": "TOKENS_LIMIT",
+            "percentage": 60,
+            "nextResetTime": 2_000_000_000_000,
+        }
+        day = {**legacy, "unit": 3, "number": 24}
+        for malformed in (
+            {**idle, "nextResetTime": "2000000001000"},
+            {**idle, "percentage": 30},
+            {**idle, "percentage": 101, "nextResetTime": 2_000_000_001_000},
+        ):
+            payload = {"success": True, "data": {"limits": [day, malformed, legacy]}}
+            with (
+                self.subTest(malformed=malformed),
+                self.assertRaises(helper.GlmUsageError),
+            ):
+                helper.parse_quota(payload)
+
+    def test_timed_wrong_size_alone_is_not_five_hour_quota(self) -> None:
+        for unit, number in ((3, 24), (2, 5)):
+            row = {
+                "type": "TOKENS_LIMIT",
+                "unit": unit,
+                "number": number,
+                "percentage": 60,
+                "nextResetTime": 2_000_000_000_000,
+            }
+            payload = {"success": True, "data": {"limits": [row]}}
+            with (
+                self.subTest(unit=unit, number=number),
+                self.assertRaises(helper.GlmUsageError),
+            ):
+                helper.parse_quota(payload)
+
+    def test_legacy_timed_row_wins_over_earlier_wrong_size(self) -> None:
+        legacy = {
+            "type": "TOKENS_LIMIT",
+            "unit": "token",
+            "number": 1_000_000,
+            "percentage": 40,
+            "nextResetTime": 2_000_000_001_000,
+        }
+        day = {
+            **legacy,
+            "unit": 3,
+            "number": 24,
+            "percentage": 73,
+            "nextResetTime": 2_000_000_000_000,
+        }
+        payload = {"success": True, "data": {"limits": [day, legacy]}}
+
+        self.assertEqual(
+            helper.parse_quota(payload)["five_hour"],
+            {"used_percent": 40, "remaining_percent": 60, "resets_at": 2_000_000_001},
+        )
+
+    def test_idle_five_hour_window_wins_over_timed_legacy_rows(self) -> None:
         payload = {
             "success": True,
             "data": {
                 "limits": [
+                    {"type": "TOKENS_LIMIT", "unit": 3, "number": 5, "percentage": 0},
+                    {
+                        "type": "TOKENS_LIMIT",
+                        "unit": 3,
+                        "number": 24,
+                        "percentage": 30,
+                        "nextResetTime": None,
+                    },
                     {
                         "type": "TOKENS_LIMIT",
                         "percentage": 90,
@@ -355,7 +550,35 @@ class ParsingTests(unittest.TestCase):
 
         window = helper.parse_quota(payload)
 
-        self.assertEqual(window["five_hour"]["used_percent"], 10)
+        self.assertEqual(
+            window["five_hour"],
+            {"used_percent": 0, "remaining_percent": 100, "resets_at": None},
+        )
+
+    def test_earliest_numeric_reset_wins_among_legacy_rows(self) -> None:
+        payload = {
+            "success": True,
+            "data": {
+                "limits": [
+                    {"type": "TOKENS_LIMIT", "percentage": 0},
+                    {
+                        "type": "TOKENS_LIMIT",
+                        "percentage": 90,
+                        "nextResetTime": 1_787_443_200_000,
+                    },
+                    {
+                        "type": "TOKENS_LIMIT",
+                        "percentage": 10,
+                        "nextResetTime": 1_787_356_800_000,
+                    },
+                ]
+            },
+        }
+
+        self.assertEqual(
+            helper.parse_quota(payload)["five_hour"],
+            {"used_percent": 10, "remaining_percent": 90, "resets_at": 1_787_356_800},
+        )
 
 
 class FetchTests(unittest.TestCase):

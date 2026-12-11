@@ -582,10 +582,17 @@ def _parse_glm_window(value: object, field: str) -> QuotaWindow | None:
         return None
     if not isinstance(value, dict):
         raise QuotaError(f"{field} window is not an object")
-    used, remaining = _percent(value.get("used_percent"), f"{field} used percentage")
+    reported_used = value.get("used_percent")
+    used, remaining = _percent(reported_used, f"{field} used percentage")
     resets_at = value.get("resets_at")
-    if resets_at is not None and (
-        not isinstance(resets_at, (int, float)) or isinstance(resets_at, bool)
+    if resets_at is None:
+        # Check the reported balance before rounding can hide small usage.
+        if reported_used != 0 or value.get("remaining_percent") != 100:
+            raise QuotaError(f"{field} needs a reset timestamp unless fully unused")
+    elif (
+        not isinstance(resets_at, (int, float))
+        or isinstance(resets_at, bool)
+        or (isinstance(resets_at, float) and not math.isfinite(resets_at))
     ):
         raise QuotaError(f"{field} resets_at is not a unix timestamp")
     return QuotaWindow(
@@ -603,8 +610,6 @@ def parse_glm_usage(payload: dict, fetched_at: int) -> GlmUsage:
     five_hour = _parse_glm_window(payload.get("five_hour"), "GLM five_hour")
     if five_hour is None:
         raise QuotaError("GLM helper payload has no five_hour window")
-    if five_hour.resets_at is None:
-        raise QuotaError("GLM helper five_hour window has no reset timestamp")
     return GlmUsage(five_hour=five_hour, fetched_at=fetched_at)
 
 
@@ -1254,7 +1259,7 @@ def load_glm_cache(path: Path) -> GlmUsage | None:
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
         five_hour = _parse_glm_window(raw["five_hour"], "GLM five_hour")
-        if five_hour is None or five_hour.resets_at is None:
+        if five_hour is None:
             return None
         return GlmUsage(five_hour, int(raw["fetched_at"]))
     except (OSError, KeyError, TypeError, ValueError, QuotaError):

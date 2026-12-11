@@ -12,6 +12,7 @@ errors, exception messages, or files.
 from __future__ import annotations
 
 import json
+import math
 import os
 import sys
 import urllib.request
@@ -148,8 +149,23 @@ def key_available(env: Callable[[str], str] | None = None) -> bool:
     return True
 
 
+def _is_finite_number(value: object) -> bool:
+    return (
+        isinstance(value, (int, float))
+        and not isinstance(value, bool)
+        and (not isinstance(value, float) or math.isfinite(value))
+    )
+
+
+def _token_window_size(entry: dict) -> tuple[int | float, int | float] | None:
+    unit, number = entry.get("unit"), entry.get("number")
+    if _is_finite_number(unit) and _is_finite_number(number):
+        return unit, number
+    return None
+
+
 def _pick_tokens_limit(limits: list) -> dict:
-    """Return the TOKENS_LIMIT entry with the nearest nextResetTime."""
+    """Prefer an identified five-hour window, falling back to timed legacy rows."""
     tokens = [
         entry
         for entry in limits
@@ -157,10 +173,38 @@ def _pick_tokens_limit(limits: list) -> dict:
     ]
     if not tokens:
         raise GlmUsageError("quota response has no TOKENS_LIMIT entry")
-    try:
-        return min(tokens, key=lambda entry: entry["nextResetTime"])
-    except (KeyError, TypeError) as exc:
-        raise GlmUsageError("TOKENS_LIMIT entry has no numeric nextResetTime") from exc
+    explicit_five_hour = []
+    legacy = []
+    for entry in tokens:
+        size = _token_window_size(entry)
+        if size == (3, 5):
+            explicit_five_hour.append(entry)
+        elif size is None:
+            legacy.append(entry)
+
+    # Once identified, 5h rows must stand on their own; other clocks cannot rescue them.
+    candidates = explicit_five_hour or legacy
+    if not candidates:
+        raise GlmUsageError("quota response has no five-hour TOKENS_LIMIT entry")
+    timed = [
+        entry for entry in candidates if _is_finite_number(entry.get("nextResetTime"))
+    ]
+    if timed:
+        return min(timed, key=lambda entry: entry["nextResetTime"])
+
+    # An untimed legacy row makes an idle 5h reading ambiguous, just like a second 5h row.
+    if len(explicit_five_hour) == 1 and all(
+        _is_finite_number(entry.get("nextResetTime")) for entry in legacy
+    ):
+        entry = explicit_five_hour[0]
+        percentage = entry.get("percentage")
+        if (
+            entry.get("nextResetTime") is None
+            and _is_finite_number(percentage)
+            and percentage == 0
+        ):
+            return entry
+    raise GlmUsageError("TOKENS_LIMIT entry has no numeric nextResetTime")
 
 
 def parse_quota(payload: dict) -> dict:
@@ -196,14 +240,12 @@ def parse_quota(payload: dict) -> dict:
         raise GlmUsageError("TOKENS_LIMIT usage percentage out of range")
 
     next_reset = entry.get("nextResetTime")
-    if not isinstance(next_reset, (int, float)) or isinstance(next_reset, bool):
-        raise GlmUsageError("TOKENS_LIMIT entry has no nextResetTime")
     used_percent = round(used)
     return {
         "five_hour": {
             "used_percent": used_percent,
             "remaining_percent": 100 - used_percent,
-            "resets_at": int(next_reset / 1000),
+            "resets_at": None if next_reset is None else int(next_reset / 1000),
         }
     }
 

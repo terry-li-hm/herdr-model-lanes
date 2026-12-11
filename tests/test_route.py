@@ -351,6 +351,53 @@ class GlmTests(unittest.TestCase):
         self.assertEqual(usage.five_hour.remaining_percent, 62)
         self.assertEqual(usage.five_hour.window_seconds, quota.GLM_WINDOW_SECONDS)
 
+    @mock.patch("herdr_model_lanes._load_helper_payload")
+    def test_query_glm_preserves_idle_quota_without_reset(
+        self, load_payload: mock.Mock
+    ) -> None:
+        load_payload.return_value = {
+            "five_hour": {
+                "used_percent": 0,
+                "remaining_percent": 100,
+                "resets_at": None,
+            }
+        }
+
+        usage = quota.query_glm(now=NOW, glm_command=["synthetic-glm"])
+
+        self.assertEqual(
+            usage,
+            quota.GlmUsage(
+                quota.QuotaWindow(0, 100, None, quota.GLM_WINDOW_SECONDS), NOW
+            ),
+        )
+        load_payload.assert_called_once()
+
+    def test_helper_and_cache_reject_invalid_glm_balances_without_a_valid_reset(
+        self,
+    ) -> None:
+        idle = {"used_percent": 0, "remaining_percent": 100, "resets_at": None}
+        invalid_windows = (
+            {**idle, "used_percent": 22, "remaining_percent": 78},
+            {**idle, "used_percent": 0.1, "remaining_percent": 99.9},
+            {**idle, "used_percent": False},
+            {**idle, "remaining_percent": 99},
+            {**idle, "remaining_percent": "100"},
+            {**idle, "resets_at": False},
+            {**idle, "resets_at": "1700000000"},
+            {**idle, "resets_at": float("inf")},
+            {**idle, "resets_at": float("nan")},
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / quota.GLM_CACHE_FILENAME
+            for window_data in invalid_windows:
+                payload = {"five_hour": window_data, "fetched_at": NOW}
+                with self.subTest(window=window_data):
+                    with self.assertRaises(quota.QuotaError):
+                        quota.parse_glm_usage(payload, fetched_at=NOW)
+                    path.write_text(json.dumps(payload), encoding="utf-8")
+                    self.assertIsNone(quota.load_glm_cache(path))
+
     def test_rejects_missing_five_hour_window(self) -> None:
         with self.assertRaisesRegex(quota.QuotaError, "five_hour"):
             quota.parse_glm_usage({"five_hour": None}, fetched_at=NOW)
@@ -393,6 +440,46 @@ class GlmTests(unittest.TestCase):
             self.assertEqual(
                 set(json.loads(path.read_text())), {"five_hour", "fetched_at"}
             )
+
+    def test_glm_cache_round_trips_full_idle_quota_with_null_reset(self) -> None:
+        usage = quota.GlmUsage(
+            quota.QuotaWindow(0, 100, None, quota.GLM_WINDOW_SECONDS), NOW
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / quota.GLM_CACHE_FILENAME
+            quota.save_glm_cache(path, usage)
+
+            self.assertIsNone(json.loads(path.read_text())["five_hour"]["resets_at"])
+            self.assertEqual(quota.load_glm_cache(path), usage)
+
+    @mock.patch("herdr_model_lanes._load_helper_payload")
+    def test_fresh_idle_glm_quota_replaces_the_previous_balance(
+        self, load_payload: mock.Mock
+    ) -> None:
+        load_payload.return_value = {
+            "five_hour": {
+                "used_percent": 0,
+                "remaining_percent": 100,
+                "resets_at": None,
+            }
+        }
+        cached = quota.GlmUsage(
+            quota.QuotaWindow(38, 62, NOW + 10_000, quota.GLM_WINDOW_SECONDS),
+            NOW - 1_000,
+        )
+        idle = quota.GlmUsage(
+            quota.QuotaWindow(0, 100, None, quota.GLM_WINDOW_SECONDS), NOW
+        )
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / quota.GLM_CACHE_FILENAME
+            quota.save_glm_cache(path, cached)
+            fresh = quota._refresh_glm(False, path, NOW, ["synthetic-glm"])
+            reloaded = quota._refresh_glm(False, path, NOW + 1, ["synthetic-glm"])
+
+        self.assertEqual(fresh, (idle, False, None))
+        self.assertEqual(reloaded, (idle, False, None))
+        load_payload.assert_called_once()
 
     def test_route_picks_glm_when_it_is_the_only_healthy_lane(self) -> None:
         spec = medium_spec()
