@@ -117,7 +117,11 @@ sends the key only as `Authorization: Bearer` and refuses redirects. It
 never reads the CLI refresh token. The Cursor helper reads the access token
 from Cursor.app's local SQLite state database and sends it only as a
 `WorkosCursorSessionToken` cookie; it never reads the refresh token.
-The Antigravity helper reads a CSRF token from a same-user process listing
-and sends it only as `X-Codeium-Csrf-Token` to loopback; it never logs or
-caches that token, and it refuses redirects and non-loopback hosts. Self-signed
-TLS is accepted only for `127.0.0.1`.
+The ordinary Antigravity quota helper uses the fixed native launcher when
+it is executable and does not try loopback if that read fails. If the
+launcher is absent or not executable, legacy discovery excludes `agy`
+processes with `--gemini_dir` but does not verify the running session's
+account or plan. On this legacy path, the helper reads a CSRF token from a
+same-user process listing and sends it only as `X-Codeium-Csrf-Token` to
+loopback; it never logs or caches that token, and it refuses redirects and
+non-loopback hosts. Self-signed TLS is accepted only for `127.0.0.1`.

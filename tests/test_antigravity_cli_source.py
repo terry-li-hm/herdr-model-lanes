@@ -346,7 +346,7 @@ class ProNativeReaderTests(unittest.TestCase):
 
 
 class LegacyNativeReaderTests(unittest.TestCase):
-    """The native CLI is read first; the local server is a fallback."""
+    """The ordinary read uses only the fixed launcher when executable."""
 
     UNUSED: ClassVar[dict] = {
         "used_percent": 0,
@@ -375,8 +375,8 @@ class LegacyNativeReaderTests(unittest.TestCase):
         self.enterContext(
             mock.patch.object(
                 helper,
-                "discover_servers",
-                side_effect=AssertionError("unexpected server discovery"),
+                "_run",
+                side_effect=AssertionError("unexpected server discovery command"),
             )
         )
         self.marker = (
@@ -388,7 +388,7 @@ class LegacyNativeReaderTests(unittest.TestCase):
         self.marker.write_text(" public-pro\n", encoding="ascii")
         self.marker.chmod(0o600)
 
-    def _install(self, output: str) -> None:
+    def _install(self, output: str, *, exit_code: int = 0) -> None:
         self.launcher.write_text(
             f"#!{sys.executable}\n"
             "import os, sys\n"
@@ -398,7 +398,8 @@ class LegacyNativeReaderTests(unittest.TestCase):
             f"with open({str(self.calls)!r}, 'a') as log:\n"
             "    log.write('usage\\n')\n"
             f"print({output!r})\n"
-            "print('synthetic stderr detail', file=sys.stderr)\n",
+            "print('synthetic stderr detail', file=sys.stderr)\n"
+            f"raise SystemExit({exit_code})\n",
             encoding="utf-8",
         )
         self.launcher.chmod(0o700)
@@ -544,6 +545,64 @@ class LegacyNativeReaderTests(unittest.TestCase):
         raw["third_party"].update(used_percent=5, remaining_percent=95)
         self.cache.write_text(json.dumps(raw), encoding="ascii")
         self.assertIsNone(quota.load_antigravity_cache(self.cache))
+
+    def test_failed_launcher_cannot_cache_quota_from_explicit_pro_process(self) -> None:
+        self._install("synthetic native failure detail", exit_code=1)
+        quota.save_antigravity_cache(self.cache, LEGACY)
+        prior_bytes = self.cache.read_bytes()
+        cold_cache = self.home / "cold-state" / self.cache.name
+        now = NOW + quota.ANTIGRAVITY_REFRESH_INTERVAL_SECS
+        discovery_results = {
+            "ps": "321 S /usr/local/bin/agy --gemini_dir=/synthetic/explicit-pro/.gemini\n",
+            "lsof": "agy 321 user 7u IPv4 0x1 0t0 TCP 127.0.0.1:63842 (LISTEN)\n",
+        }
+        pro_windows = cli.parse_usage(_payload(), gemini_only=True)
+        helper_stdout = []
+
+        def run_helper(command: list[str], **_options) -> subprocess.CompletedProcess:
+            # Simulate the helper subprocess while keeping the real consumer and cache path.
+            self.assertEqual(command, quota.default_antigravity_command())
+            with (
+                mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
+                mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            ):
+                status = helper.main()
+            helper_stdout.append(stdout.getvalue())
+            return subprocess.CompletedProcess(
+                command, status, stdout=stdout.getvalue(), stderr=stderr.getvalue()
+            )
+
+        with (
+            mock.patch.object(
+                quota, "subprocess", mock.Mock(wraps=subprocess)
+            ) as consumer,
+            mock.patch.object(
+                helper,
+                "_run",
+                side_effect=lambda command, _timeout: discovery_results[command[0]],
+            ) as discovery_command,
+            mock.patch.object(
+                helper, "fetch_quota", return_value=pro_windows
+            ) as fetch_pro,
+        ):
+            consumer.run.side_effect = run_helper
+            error = "Antigravity helper failed with rc=1"
+            self.assertEqual(
+                quota._refresh_antigravity(False, self.cache, now, None),
+                (LEGACY, True, error),
+            )
+            self.assertEqual(
+                quota._refresh_antigravity(False, cold_cache, now, None),
+                (None, False, error),
+            )
+
+        self._assert_calls(2)
+        discovery_command.assert_not_called()
+        fetch_pro.assert_not_called()
+        self.assertEqual(helper_stdout, ["", ""])
+        self.assertEqual(self.cache.read_bytes(), prior_bytes)
+        self.assertEqual(quota.load_antigravity_cache(self.cache).fetched_at, NOW)
+        self.assertFalse(cold_cache.exists())
 
     def test_native_fixture_reads_through_helper_and_query_path(self) -> None:
         captured = (

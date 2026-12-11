@@ -11,7 +11,7 @@ from unittest import mock
 from urllib.error import URLError
 
 import antigravity_usage as helper
-from antigravity_cli_source import NativeCliError, parse_usage
+from antigravity_cli_source import parse_usage
 
 SYNTHETIC_CSRF = "synthetic-csrf-token-for-tests"
 FIXTURES = Path("tests/fixtures/antigravity")
@@ -25,6 +25,9 @@ IDE_PS = (
     f"--csrf_token {SYNTHETIC_CSRF} --app_data_dir antigravity-ide\n"
 )
 AGY_PS = "61001 /Users/terry/.local/bin/agy --print-timeout 10m0s\n"
+PROFILED_AGY_PS = (
+    "321 S /usr/local/bin/agy --gemini_dir=/synthetic/explicit-pro/.gemini\n"
+)
 LSOF = "language_ 42389 terry 7u IPv4 0x1 0t0 TCP 127.0.0.1:63842 (LISTEN)\n"
 
 
@@ -284,15 +287,37 @@ class DiscoveryTests(unittest.TestCase):
         self.assertEqual(servers[0].kind, "cli")
         self.assertIsNone(servers[0].csrf_token)
 
-    def test_probe_available_is_true_for_app_server(self) -> None:
+    def test_discovery_skips_both_cli_profile_forms_before_lsof(self) -> None:
+        lsof_for_pid = mock.Mock(return_value=LSOF)
+        servers = helper.discover_servers(
+            ps_output=(
+                PROFILED_AGY_PS
+                + "322 S /usr/local/bin/agy --gemini_dir /synthetic/explicit-pro/.gemini\n"
+                + AGY_PS
+                + APP_PS
+            ),
+            lsof_for_pid=lsof_for_pid,
+        )
+
+        self.assertEqual(
+            lsof_for_pid.call_args_list, [mock.call(61001), mock.call(42389)]
+        )
+        self.assertEqual([server.kind for server in servers], ["app", "cli"])
+
+    @mock.patch.object(helper, "_native_launcher_available", return_value=False)
+    def test_legacy_probe_accepts_app_but_not_ide_or_profiled_cli(
+        self, _native_available: mock.Mock
+    ) -> None:
         self.assertTrue(
             helper.probe_available(ps_output=APP_PS, lsof_for_pid=lambda _pid: LSOF)
         )
         self.assertFalse(
-            helper.probe_available(ps_output=IDE_PS, lsof_for_pid=lambda _pid: LSOF)
+            helper.probe_available(
+                ps_output=IDE_PS + PROFILED_AGY_PS, lsof_for_pid=lambda _pid: LSOF
+            )
         )
 
-    def test_legacy_probe_is_true_with_executable_launcher_and_no_discovery(
+    def test_probe_prefers_executable_launcher_and_discovers_when_unusable(
         self,
     ) -> None:
         home = tempfile.TemporaryDirectory(prefix="herdr-native-home-")
@@ -307,8 +332,8 @@ class DiscoveryTests(unittest.TestCase):
                 helper, "discover_servers", wraps=helper.discover_servers
             ) as discover,
         ):
-            # An executable launcher answers without any server discovery.
-            self.assertTrue(helper.probe_available())
+            # An executable launcher counts even if there are no running servers.
+            self.assertTrue(helper.probe_available(ps_output=""))
             discover.assert_not_called()
             # A launcher the user cannot run is no launcher at all.
             launcher.chmod(0o644)
@@ -318,8 +343,10 @@ class DiscoveryTests(unittest.TestCase):
             self.assertFalse(helper.probe_available(ps_output=""))
             self.assertEqual(discover.call_count, 2)
 
-    def test_legacy_probe_is_false_without_launcher_or_server(self) -> None:
-        # The module HOME has no ~/.local/bin/agy.
+    @mock.patch.object(helper, "_native_launcher_available", return_value=False)
+    def test_legacy_probe_is_false_without_launcher_or_server(
+        self, _native_available: mock.Mock
+    ) -> None:
         self.assertFalse(
             helper.probe_available(
                 ps_output=APP_PS + IDE_PS, lsof_for_pid=lambda _pid: ""
@@ -492,38 +519,40 @@ class MainTests(unittest.TestCase):
         captured = NATIVE_FIXTURE.read_text(encoding="utf-8")
         return parse_usage(json.loads(captured))
 
-    def test_main_prints_json_and_never_csrf(self) -> None:
+    def test_without_executable_launcher_app_or_unprofiled_cli_returns_quota(
+        self,
+    ) -> None:
         payload = json.loads(
             (FIXTURES / "quota-summary-weekly.json").read_text(encoding="utf-8")
         )
-        server = helper.LocalServer(42389, 63842, SYNTHETIC_CSRF, "app")
-        with (
-            mock.patch.object(
-                helper,
-                "fetch_native_cli",
-                side_effect=NativeCliError("Antigravity native CLI unavailable"),
-            ) as native,
-            mock.patch.object(helper, "discover_servers", return_value=[server]),
-            mock.patch.object(
-                helper, "fetch_quota", return_value=helper.parse_quota_summary(payload)
-            ),
-            mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
-            mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
-        ):
-            rc = helper.main()
+        for ps_output in (APP_PS, AGY_PS):
+            with (
+                self.subTest(ps_output=ps_output),
+                mock.patch.object(
+                    helper, "_native_launcher_available", return_value=False
+                ),
+                mock.patch.object(helper, "fetch_native_cli") as native,
+                mock.patch.object(helper, "_run", side_effect=[ps_output, LSOF]),
+                mock.patch.object(
+                    helper, "_open", return_value=FakeResponse(payload)
+                ) as local,
+                mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
+                mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
+            ):
+                self.assertEqual(helper.main(), 0)
+                native.assert_not_called()
+                local.assert_called_once()
+                self.assertNotIn(SYNTHETIC_CSRF, stdout.getvalue())
+                self.assertEqual(stderr.getvalue(), "")
+                self.assertEqual(
+                    json.loads(stdout.getvalue()), helper.parse_quota_summary(payload)
+                )
 
-        native.assert_called_once_with()
-        self.assertEqual(rc, 0)
-        self.assertNotIn(SYNTHETIC_CSRF, stdout.getvalue())
-        self.assertNotIn(SYNTHETIC_CSRF, stderr.getvalue())
-        self.assertEqual(
-            json.loads(stdout.getvalue())["gemini"]["remaining_percent"], 42
-        )
-
-    def test_legacy_main_prints_native_cli_windows_without_local_fallback(
+    def test_default_main_prints_native_cli_windows_without_local_fallback(
         self,
     ) -> None:
         with (
+            mock.patch.object(helper, "_native_launcher_available", return_value=True),
             mock.patch.object(
                 helper, "fetch_native_cli", return_value=self._native_windows()
             ) as native,
@@ -557,6 +586,7 @@ class MainTests(unittest.TestCase):
         marker.chmod(0o600)
         with (
             mock.patch.dict(os.environ, {"HOME": home.name}),
+            mock.patch.object(helper, "_native_launcher_available", return_value=True),
             mock.patch.object(
                 helper, "fetch_native_cli", return_value=self._native_windows()
             ) as native,
@@ -578,43 +608,58 @@ class MainTests(unittest.TestCase):
         self.assertNotIn("source", payload)
         self.assertEqual(payload, self.NATIVE_WINDOWS)
 
-    def test_legacy_main_falls_back_to_local_server_when_cli_fails(self) -> None:
-        local = {
-            "gemini": {
-                **self.NATIVE_WINDOWS["gemini"],
-                "remaining_percent": 42,
-                "used_percent": 58,
-            }
-        }
-        for failure in (
-            "Antigravity native CLI unavailable",
-            "Antigravity native CLI usage failed",
-            "Antigravity native CLI returned invalid JSON",
+    def test_installed_launcher_failures_do_not_probe_responding_local_servers(
+        self,
+    ) -> None:
+        payload = json.loads(
+            (FIXTURES / "quota-summary-weekly.json").read_text(encoding="utf-8")
+        )
+        detail = b"synthetic launcher detail"
+        for result, message in (
+            (subprocess.CompletedProcess([], 1, stdout=detail), "usage failed"),
+            (subprocess.TimeoutExpired([], 9, output=detail), "timed out"),
+            (
+                subprocess.CompletedProcess([], 0, stdout=detail),
+                "returned invalid JSON",
+            ),
+            (
+                subprocess.CompletedProcess([], 0, stdout=b"{}"),
+                "returned unexpected quota data",
+            ),
         ):
             with (
-                self.subTest(failure=failure),
+                self.subTest(message=message),
                 mock.patch.object(
-                    helper, "fetch_native_cli", side_effect=NativeCliError(failure)
-                ) as native,
+                    helper, "_native_launcher_available", return_value=True
+                ),
+                mock.patch.object(subprocess, "run", side_effect=[result]) as native,
                 mock.patch.object(
-                    helper, "fetch_from_local", return_value=local
-                ) as fallback,
+                    helper, "_run", side_effect=[PROFILED_AGY_PS + APP_PS, LSOF, LSOF]
+                ) as discovery_command,
+                mock.patch.object(
+                    helper, "_open", return_value=FakeResponse(payload)
+                ) as local,
                 mock.patch("sys.stdout", new_callable=io.StringIO) as stdout,
                 mock.patch("sys.stderr", new_callable=io.StringIO) as stderr,
             ):
-                rc = helper.main()
+                self.assertEqual(helper.main(), 1)
+                native.assert_called_once()
+                self.assertEqual(
+                    native.call_args.args[0],
+                    [str(Path.home() / helper.NATIVE_LAUNCHER), "usage", "--json"],
+                )
+                discovery_command.assert_not_called()
+                local.assert_not_called()
+                self.assertEqual(stdout.getvalue(), "")
+                self.assertEqual(
+                    stderr.getvalue(),
+                    f"antigravity usage error: Antigravity native CLI {message}\n",
+                )
 
-            self.assertEqual(rc, 0)
-            native.assert_called_once_with()
-            fallback.assert_called_once_with()
-            self.assertEqual(stderr.getvalue(), "")
-            self.assertEqual(json.loads(stdout.getvalue()), local)
-
-    def test_legacy_main_exits_one_with_local_message_when_both_fail(self) -> None:
+    def test_without_executable_launcher_reports_local_failure(self) -> None:
         with (
-            mock.patch.object(
-                helper, "fetch_native_cli", side_effect=NativeCliError("unused")
-            ),
+            mock.patch.object(helper, "_native_launcher_available", return_value=False),
+            mock.patch.object(helper, "fetch_native_cli") as native,
             mock.patch.object(
                 helper,
                 "fetch_from_local",
@@ -628,6 +673,7 @@ class MainTests(unittest.TestCase):
             rc = helper.main()
 
         self.assertEqual(rc, 1)
+        native.assert_not_called()
         self.assertEqual(stdout.getvalue(), "")
         self.assertEqual(
             stderr.getvalue(),
@@ -644,7 +690,11 @@ class ProMainTests(unittest.TestCase):
         self.stderr = self.enterContext(
             mock.patch("sys.stderr", new_callable=io.StringIO)
         )
-        for name in ("fetch_from_local", "discover_servers"):
+        for name in (
+            "_native_launcher_available",
+            "fetch_from_local",
+            "discover_servers",
+        ):
             forbidden = self.enterContext(mock.patch.object(helper, name))
             self.addCleanup(forbidden.assert_not_called)
 

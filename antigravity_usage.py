@@ -3,13 +3,15 @@
 Prints only normalized quota windows as JSON. The fixed native launcher
 (``~/.local/bin/agy``) owns profile resolution and authentication. The
 ``--profile pro`` invocation prints only native Gemini windows and never
-falls back. The default invocation asks the native launcher first.
+falls back. The default invocation uses only the native launcher when it
+is executable, even if the read fails.
 
-The default fallback discovers a same-user Antigravity.app language_server
-or running ``agy`` CLI and POSTs to its loopback Connect RPC. It reads the
-CSRF token from the process's argv when present, but never puts it in
-constructed argv, output, errors, logs, caches, or files. It uses only
-already-running servers and skips TLS verification only for 127.0.0.1.
+Without an executable launcher, the default invocation discovers a same-user
+Antigravity.app language_server or running ``agy`` without ``--gemini_dir``.
+This legacy read uses the running session without verifying its account.
+It POSTs to loopback Connect RPC, using the CSRF token from the process's
+argv when present, but never puts it in constructed argv, output, errors,
+logs, caches, or files. It skips TLS verification only for 127.0.0.1.
 """
 
 from __future__ import annotations
@@ -242,12 +244,17 @@ def parse_language_server_line(line: str) -> tuple[int, str | None, str] | None:
     lowered = command.lower()
     if "antigravity-ide" in lowered or "--app_data_dir antigravity-ide" in lowered:
         return None
+    path, *arguments = command.split()
+    if path.rsplit("/", 1)[-1] == "agy":
+        # An explicitly selected profile must not supply ordinary quota.
+        if any(
+            arg == "--gemini_dir" or arg.startswith("--gemini_dir=")
+            for arg in arguments
+        ):
+            return None
+        return pid, None, "cli"
     if "language_server" in lowered and "--app_data_dir antigravity" in lowered:
         return pid, _parse_csrf(command), "app"
-    path = command.split(None, 1)[0]
-    name = path.rsplit("/", 1)[-1]
-    if name == "agy":
-        return pid, None, "cli"
     return None
 
 
@@ -456,12 +463,11 @@ def main(argv: Sequence[str] = ()) -> int:
     try:
         if pro_profile:
             payload = _fetch_pro_windows()
+        elif _native_launcher_available():
+            # A loopback server may belong to a different account from the launcher.
+            payload = fetch_native_cli()
         else:
-            try:
-                payload = fetch_native_cli()
-            except NativeCliError:
-                # Only the default invocation can ask an existing local server.
-                payload = fetch_from_local()
+            payload = fetch_from_local()
     except (AntigravityUsageError, NativeCliError) as exc:
         print(f"antigravity usage error: {exc}", file=sys.stderr)
         return 1

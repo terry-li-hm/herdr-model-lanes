@@ -105,22 +105,25 @@ five-minute cadence (the window is five hours), shows `Gl n/a` when no key is
 available, and the router judges it on a five-hour pace, not a weekly one.
 
 Antigravity (Google `agy` CLI) quota comes from the bundled
-`antigravity_usage.py` helper in the same shape. It is the sole credential
-boundary for Antigravity: it discovers a same-user Antigravity.app
-`language_server` (preferred) or a running `agy` process from `ps`/`lsof`,
-reads the CSRF token from that process's argv when present, and POSTs
-`RetrieveUserQuotaSummary` to `127.0.0.1` only. The CSRF token never appears
-in argv constructed by this plugin, logs, caches, or errors. Self-signed TLS
-is accepted only for that loopback host. That local read is the fallback:
-the helper first runs `~/.local/bin/agy usage --json`, as the paragraph below
-sets out, and never starts the desktop app. If both reads fail, Antigravity
-displays as `Ag n/a`. The `Ag` segment uses the same `!`/`!!`/`~` rules and
-refreshes every five minutes, like Codex, GLM, and Kimi, because the router
-uses the tightest Gemini bucket (weekly, or five-hour when that is more
-constrained). Claude/GPT buckets on the same plan are not the routing window
-because a default `agy` session spends Gemini.
+`antigravity_usage.py` helper in the same shape. It runs the fixed
+`~/.local/bin/agy usage --json` launcher without needing an existing session.
+If the launcher is executable but the read fails, the helper reports the
+error without trying a local server.
 
-The helper asks `~/.local/bin/agy usage --json` first and falls back to an already-running local server only when that CLI read fails.
+Only when the fixed launcher is absent or not executable does the helper
+look for an already-running same-user Antigravity.app `language_server`
+(preferred) or an `agy` process without `--gemini_dir`. This legacy read
+reflects the running session; it does not verify the account or plan. The
+helper never starts the desktop app. It POSTs `RetrieveUserQuotaSummary` to
+`127.0.0.1` only, with the CSRF token from the process's argv when present.
+The token never appears in argv constructed by this plugin, logs, caches,
+or errors. Self-signed TLS is accepted only for that loopback host.
+
+The `Ag` segment uses the same `!`/`!!`/`~` rules and refreshes every five
+minutes, like Codex, GLM, and Kimi, because the router uses the tightest
+Gemini bucket (weekly, or five-hour when that is more constrained).
+Claude/GPT buckets on the same plan are not the routing window because a
+default `agy` session spends Gemini.
 
 Kimi Code quota comes from the bundled `kimi_usage.py` helper in the same
 shape. It is the sole credential boundary for Kimi Code: the key is looked
@@ -320,9 +323,10 @@ a `~/.claude/.credentials.json` (or `CLAUDE_CONFIG_DIR` equivalent) owned by
 the current user with `0600`-style permissions. Grok support
 additionally requires a Grok CLI login under `~/.grok`. GLM support
 additionally requires a Z.ai/BigModel API key from one of the sources above.
-Antigravity support additionally requires Antigravity.app or `agy` already
-running so the loopback quota server can be probed. Kimi Code support
-additionally requires `KIMI_CODE_API_KEY` or a signed-in Kimi Code CLI.
+Antigravity requires either an executable `~/.local/bin/agy` launcher or,
+for legacy reads, a running Antigravity.app or `agy` without `--gemini_dir`.
+Kimi Code support additionally requires `KIMI_CODE_API_KEY` or a signed-in
+Kimi Code CLI.
 Cursor support additionally requires a signed-in Cursor.app session.
 
 Install the pinned release from GitHub:
@@ -356,10 +360,10 @@ credentials; deleting that directory removes every trace.
   `~/.claude` credentials file with owner-only permissions); other platforms
   show `n/a`.
 - Codex, Claude, Grok, GLM, Antigravity, Kimi Code, and Cursor are the
-  supported quota providers. Antigravity quota is available only while
-  Antigravity.app or `agy` is already running. Kimi Code uses the coding
-  membership API, not Moonshot Open Platform balance. Cursor uses the
-  local Cursor.app session, not `CURSOR_API_KEY`.
+  supported quota providers. Antigravity needs a running session only for
+  the legacy read when the fixed launcher is absent or not executable. Kimi
+  Code uses the coding membership API, not Moonshot Open Platform balance.
+  Cursor uses the local Cursor.app session, not `CURSOR_API_KEY`.
 
 See `SECURITY.md` for the trust model and reporting channels.
 
@@ -367,10 +371,10 @@ See `SECURITY.md` for the trust model and reporting channels.
 
 ## Using `ag` without Herdr
 
-Herdr is only the front end. The quota readers talk to Codex, Anthropic, Grok, GLM, and a local
-Antigravity server
-directly, lane selection is a pure function over their caches, and `ag` makes no
-Herdr call unless `HERDR_PANE_ID` is set. In any shell:
+Herdr is only the front end. The quota readers work directly with their
+sources, including the fixed Antigravity launcher or an eligible legacy
+local server. Lane selection is a pure function over their caches, and `ag`
+makes no Herdr call unless `HERDR_PANE_ID` is set. In any shell:
 
 ```sh
 git clone https://github.com/terry-li-hm/herdr-model-lanes ~/code/herdr-model-lanes
