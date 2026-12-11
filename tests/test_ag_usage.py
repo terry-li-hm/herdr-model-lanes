@@ -2307,13 +2307,22 @@ code = quota.main(['ag', 'usage', sys.argv[1]])
 assert not providers.intersection(sys.modules), providers.intersection(sys.modules)
 raise SystemExit(code)
 """
-    usage_line = (
-        b"usage: ag usage [-h] [--json] [--refresh]\n"
-        b"                [--plan | --providers PROVIDER [PROVIDER ...]]\n"
-    )
-    help_text = b"""usage: ag usage [-h] [--json] [--refresh]
-                [--plan | --providers PROVIDER [PROVIDER ...]]
 
+    def unwrap_usage(output: bytes, usage_end: bytes) -> bytes:
+        # argparse versions wrap the synopsis differently; keep the help body
+        # and error line byte-for-byte by stopping at the synopsis boundary.
+        usage, boundary, rest = output.partition(usage_end)
+        if not boundary:
+            return output
+        return usage.replace(b"\n                ", b" ") + boundary + rest
+
+    usage_line = (
+        b"usage: ag usage [-h] [--json] [--refresh] "
+        b"[--plan | --providers PROVIDER [PROVIDER ...]]\n"
+    )
+    help_text = (
+        usage_line
+        + b"""
 Print one row per configured provider with remaining percentage and reset
 time. Providers: Codex, Claude, Grok, GLM, Antigravity, Kimi Code, Cursor. A
 failed provider shows n/a with its error; the exit code is nonzero only if
@@ -2332,6 +2341,7 @@ options:
                         claude, grok, glm, antigravity, antigravity_claude,
                         kimi, cursor
 """
+    )
     for flag, code, stdout, stderr in (
         ("--help", 0, help_text, b""),
         (
@@ -2349,5 +2359,5 @@ options:
             check=False,
         )
         assert result.returncode == code, result.stderr
-        assert result.stdout == stdout
-        assert result.stderr == stderr
+        assert unwrap_usage(result.stdout, b"\n\n") == stdout
+        assert unwrap_usage(result.stderr, b"\nag usage: error:") == stderr
