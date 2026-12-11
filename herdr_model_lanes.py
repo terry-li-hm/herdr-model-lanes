@@ -1757,8 +1757,18 @@ def _refresh_codex(
     codex_bin: str,
 ) -> tuple[CodexUsage | None, bool, str | None]:
     with _cache_lock(cache_path):
-        cached = _discard_expired(cache_path, load_codex_cache(cache_path), now)
-        attempted_at = _load_attempt(_attempt_path(cache_path))
+        cached = load_codex_cache(cache_path)
+        attempt_path = _attempt_path(cache_path)
+        attempted_at = _load_attempt(attempt_path)
+        cached_reset = cached.weekly.resets_at if cached is not None else None
+        if cached_reset is not None and cached_reset <= now:
+            # Keep the reset boundary on disk for later calls, but neither the
+            # old balance nor a pre-reset attempt counts in the new window.
+            cached = None
+            if attempted_at is not None and attempted_at < cached_reset:
+                attempted_at = None
+        else:
+            cached = _discard_expired(cache_path, cached, now)
         freshness = max(
             cached.fetched_at if cached is not None else 0,
             attempted_at or 0,
@@ -1770,9 +1780,12 @@ def _refresh_codex(
                 and attempted_at > cached.fetched_at
             )
             return cached, failed_after_cache, None
-        _save_attempt(_attempt_path(cache_path), now)
+        _save_attempt(attempt_path, now)
         try:
             usage = query_codex(now=now, codex_bin=codex_bin)
+            source_reset = usage.weekly.resets_at
+            if source_reset is not None and source_reset <= now:
+                raise QuotaError("Codex weekly window has already ended")
             save_codex_cache(cache_path, usage)
             return usage, False, None
         except QuotaError as exc:

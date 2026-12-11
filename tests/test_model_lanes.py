@@ -1145,6 +1145,100 @@ class RefreshTests(unittest.TestCase):
         )
 
 
+class CodexWeeklyRefreshTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.cache = Path(directory) / quota.CODEX_CACHE_FILENAME
+        self.previous = quota.CodexUsage(window(98, 2, 0), NOW - 20, "pro")
+        self.fresh = quota.CodexUsage(window(5, 95, 604_800), NOW, "pro")
+        self.source = self.enterContext(mock.patch.object(quota, "query_codex"))
+        self.source.return_value = self.fresh
+
+    def refresh_codex(
+        self, now: int, *, force: bool = False
+    ) -> tuple[quota.CodexUsage | None, bool, str | None]:
+        return quota._refresh_codex(force, self.cache, now, "fixture-no-executable")
+
+    def test_recent_balance_is_cached_just_before_reset(self) -> None:
+        quota.save_codex_cache(self.cache, self.previous)
+
+        self.assertEqual(self.refresh_codex(NOW - 1), (self.previous, False, None))
+        self.source.assert_not_called()
+
+    def test_recent_balance_refreshes_exactly_at_reset(self) -> None:
+        quota.save_codex_cache(self.cache, self.previous)
+
+        self.assertEqual(self.refresh_codex(NOW), (self.fresh, False, None))
+        self.source.assert_called_once_with(now=NOW, codex_bin="fixture-no-executable")
+        self.assertEqual(quota.load_codex_cache(self.cache), self.fresh)
+
+    def test_recent_balance_refreshes_just_after_reset(self) -> None:
+        quota.save_codex_cache(self.cache, self.previous)
+        fresh = replace(self.fresh, fetched_at=NOW + 1)
+        self.source.return_value = fresh
+
+        self.assertEqual(self.refresh_codex(NOW + 1), (fresh, False, None))
+        self.source.assert_called_once()
+
+    def test_reset_bypasses_pre_reset_failure_but_backs_off_after_new_failure(
+        self,
+    ) -> None:
+        quota.save_codex_cache(self.cache, self.previous)
+        self.source.side_effect = quota.QuotaError("Codex offline")
+
+        before_reset = self.refresh_codex(NOW - 1, force=True)
+        at_reset = self.refresh_codex(NOW)
+        after_reset = self.refresh_codex(NOW + 1)
+        self.assertEqual(before_reset, (self.previous, True, "Codex offline"))
+        self.assertEqual(at_reset, (None, False, "Codex offline"))
+        self.assertEqual(after_reset, (None, False, None))
+        self.assertEqual(
+            [call.kwargs["now"] for call in self.source.call_args_list],
+            [NOW - 1, NOW],
+        )
+        self.assertEqual(quota.load_codex_cache(self.cache), self.previous)
+
+        retry_at = NOW + quota.CODEX_REFRESH_INTERVAL_SECS
+        fresh = replace(self.fresh, fetched_at=retry_at)
+        self.source.side_effect = None
+        self.source.return_value = fresh
+        self.assertEqual(self.refresh_codex(retry_at), (fresh, False, None))
+        self.assertEqual(self.source.call_count, 3)
+
+    def test_force_bypasses_backoff_after_reset(self) -> None:
+        quota.save_codex_cache(self.cache, self.previous)
+        quota._save_attempt(quota._attempt_path(self.cache), NOW)
+        fresh = replace(self.fresh, fetched_at=NOW + 1)
+        self.source.return_value = fresh
+
+        self.assertEqual(self.refresh_codex(NOW + 1, force=True), (fresh, False, None))
+        self.source.assert_called_once()
+
+    def test_source_reading_at_or_past_its_reset_is_not_returned_or_cached(
+        self,
+    ) -> None:
+        for reset_delta in (0, -1):
+            with self.subTest(reset_delta=reset_delta):
+                self.source.return_value = quota.CodexUsage(
+                    window(95, 5, reset_delta), NOW, "pro"
+                )
+
+                usage, stale, error = self.refresh_codex(NOW, force=True)
+                self.assertIsNone(usage)
+                self.assertFalse(stale)
+                self.assertIsNotNone(error)
+                self.assertFalse(self.cache.exists())
+
+    def test_source_reading_without_known_reset_is_not_treated_as_ended(self) -> None:
+        unknown_reset = quota.CodexUsage(window(5, 95, None), NOW, "pro")
+        self.source.return_value = unknown_reset
+
+        self.assertEqual(self.refresh_codex(NOW), (unknown_reset, False, None))
+        # The existing loader cannot reuse a disk cache without a known reset.
+        self.assertEqual(self.refresh_codex(NOW + 1), (None, False, None))
+        self.source.assert_called_once()
+
+
 def _lock_writer(state_dir: str, remaining: int) -> None:
     path = Path(state_dir) / quota.CODEX_CACHE_FILENAME
     usage = quota.CodexUsage(window(100 - remaining, remaining, 10_000), NOW, "pro")
