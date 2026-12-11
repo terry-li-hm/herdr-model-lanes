@@ -63,6 +63,40 @@ class ParseTests(unittest.TestCase):
         window = helper.parse_usage_summary(payload)
         self.assertEqual(window["monthly"]["remaining_percent"], 100)
 
+    def test_rejects_billing_cycle_timestamps_without_offsets(self) -> None:
+        payload = {
+            "billingCycleStart": "2026-08-19T06:05:05Z",
+            "billingCycleEnd": "2026-09-19T06:05:05Z",
+            "isUnlimited": True,
+        }
+        for field in ("billingCycleStart", "billingCycleEnd"):
+            with self.subTest(field=field):
+                sample = dict(payload)
+                sample[field] = payload[field].removesuffix("Z")
+                with self.assertRaisesRegex(
+                    helper.CursorUsageError, f"^{field} is not a timestamp$"
+                ):
+                    helper.parse_usage_summary(sample)
+
+    def test_normalizes_billing_cycle_with_different_numeric_offsets(self) -> None:
+        payload = {
+            "billingCycleStart": "2026-08-19T01:05:05-05:00",
+            "billingCycleEnd": "2026-09-19T14:05:05+08:00",
+            "individualUsage": {"plan": {"enabled": True, "totalPercentUsed": 24}},
+        }
+
+        window = helper.parse_usage_summary(payload)
+
+        self.assertEqual(
+            window["monthly"],
+            {
+                "used_percent": 24,
+                "remaining_percent": 76,
+                "resets_at": payload["billingCycleEnd"],
+                "window_seconds": 2_678_400,
+            },
+        )
+
     def test_rejects_missing_plan(self) -> None:
         with self.assertRaisesRegex(helper.CursorUsageError, "plan"):
             helper.parse_usage_summary(

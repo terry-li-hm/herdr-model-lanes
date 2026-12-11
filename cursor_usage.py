@@ -142,6 +142,9 @@ def _parse_iso(value: object, field: str) -> int:
         parsed = datetime.fromisoformat(value)
     except ValueError as exc:
         raise CursorUsageError(f"{field} is not a timestamp") from exc
+    # Without an offset, timestamp() would interpret the value in the host timezone.
+    if parsed.utcoffset() is None:
+        raise CursorUsageError(f"{field} is not a timestamp")
     return int(parsed.timestamp())
 
 
