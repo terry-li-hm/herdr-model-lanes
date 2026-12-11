@@ -1,6 +1,7 @@
 import io
 import json
 import os
+import subprocess
 import tempfile
 import unittest
 import urllib.request
@@ -631,6 +632,65 @@ class MainTests(unittest.TestCase):
         self.assertEqual(
             stderr.getvalue(),
             "antigravity usage error: no local Antigravity quota server is running\n",
+        )
+
+
+class ProMainTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.run_launcher = self.enterContext(mock.patch.object(subprocess, "run"))
+        self.stdout = self.enterContext(
+            mock.patch("sys.stdout", new_callable=io.StringIO)
+        )
+        self.stderr = self.enterContext(
+            mock.patch("sys.stderr", new_callable=io.StringIO)
+        )
+        for name in ("fetch_from_local", "discover_servers"):
+            forbidden = self.enterContext(mock.patch.object(helper, name))
+            self.addCleanup(forbidden.assert_not_called)
+
+    def _assert_pro_unavailable(self) -> None:
+        self.assertEqual(helper.main(["--profile", "pro"]), 1)
+        self.run_launcher.assert_called_once()
+        self.assertIn("--vivesca-profile=pro", self.run_launcher.call_args.args[0])
+        self.assertEqual(self.stdout.getvalue(), "")
+        self.assertEqual(
+            self.stderr.getvalue(),
+            "antigravity usage error: Antigravity Gemini Pro quota unavailable\n",
+        )
+
+    def test_pro_native_failure_never_retries_or_uses_loopback(self) -> None:
+        self.run_launcher.return_value = subprocess.CompletedProcess(
+            [], 1, stdout=b"synthetic native error detail"
+        )
+
+        self._assert_pro_unavailable()
+
+    def test_pro_requires_gemini_even_when_third_party_is_available(self) -> None:
+        payload = json.loads(NATIVE_FIXTURE.read_text(encoding="utf-8"))
+        groups = payload["command"]["data"]["groups"]
+        groups[:] = [group for group in groups if group["name"] != "Gemini Models"]
+        self.run_launcher.return_value = subprocess.CompletedProcess(
+            [], 0, stdout=json.dumps(payload).encode()
+        )
+
+        self._assert_pro_unavailable()
+
+    def test_only_the_exact_pro_selector_is_accepted(self) -> None:
+        invalid_args = (
+            ["--profile"],
+            ["--profile", "ordinary"],
+            ["--profile=pro"],
+            ["--profile", "pro", "--profile", "pro"],
+            ["--profile", "pro", "synthetic unknown argument"],
+        )
+        for args in invalid_args:
+            with self.subTest(args=args):
+                self.assertEqual(helper.main(args), 2)
+        self.run_launcher.assert_not_called()
+        self.assertEqual(self.stdout.getvalue(), "")
+        self.assertEqual(
+            self.stderr.getvalue(),
+            "usage: antigravity_usage.py [--profile pro]\n" * len(invalid_args),
         )
 
 

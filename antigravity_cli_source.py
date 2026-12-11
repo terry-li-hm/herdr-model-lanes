@@ -1,4 +1,4 @@
-"""Usage from the native Antigravity CLI on the ordinary profile."""
+"""Usage from the fixed native Antigravity CLI launcher."""
 
 from __future__ import annotations
 
@@ -45,8 +45,10 @@ def _validated_reset(value: object, fraction: float) -> str | None:
     return value
 
 
-def parse_usage(payload: object) -> dict[str, dict[str, int | str | None]]:
-    """Normalize each reported pool to its tightest, weekly and 5h windows."""
+def parse_usage(
+    payload: object, *, gemini_only: bool = False
+) -> dict[str, dict[str, int | str | None]]:
+    """Normalize tightest, weekly and 5h windows for all pools or just Gemini."""
     if not isinstance(payload, dict) or payload.get("status") != "SUCCESS":
         raise NativeCliError(_INVALID_USAGE)
     command = payload.get("command")
@@ -63,6 +65,9 @@ def parse_usage(payload: object) -> dict[str, dict[str, int | str | None]]:
         if not isinstance(name, str) or name not in _POOLS:
             raise NativeCliError(_INVALID_USAGE)
         pool, prefix = _POOLS[name]
+        if gemini_only and pool != "gemini":
+            # The Pro sidebar reads only Gemini; unrelated buckets may lack resets.
+            continue
         buckets = group.get("buckets")
         if pool in seen_pools or not isinstance(buckets, list):
             raise NativeCliError(_INVALID_USAGE)
@@ -126,12 +131,19 @@ def _reject_non_json_constant(_value: str) -> None:
     raise ValueError("non-JSON constant")
 
 
-def fetch_native_cli() -> dict[str, dict[str, int | str | None]]:
+def fetch_native_cli(
+    *, pro_profile: bool = False
+) -> dict[str, dict[str, int | str | None]]:
     """Ask only the fixed native launcher; retain no raw CLI output."""
     try:
         launcher = Path.home() / ".local" / "bin" / "agy"
+        command = [str(launcher)]
+        if pro_profile:
+            # The launcher owns profile resolution and authentication.
+            command.append("--vivesca-profile=pro")
+        command.extend(["usage", "--json"])
         result = subprocess.run(
-            [str(launcher), "usage", "--json"],
+            command,
             cwd="/",
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
@@ -155,4 +167,4 @@ def fetch_native_cli() -> dict[str, dict[str, int | str | None]]:
         )
     except (ValueError, RecursionError):
         raise NativeCliError("Antigravity native CLI returned invalid JSON") from None
-    return parse_usage(payload)
+    return parse_usage(payload, gemini_only=pro_profile)

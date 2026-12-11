@@ -3,6 +3,7 @@
 import io
 import json
 import os
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -273,6 +274,75 @@ class NativeParserTests(unittest.TestCase):
         ):
             with self.subTest(payload=payload), self.assertRaises(cli.NativeCliError):
                 cli.parse_usage(payload)
+
+    def test_gemini_only_omits_even_valid_third_party_windows(self) -> None:
+        payload = _payload()
+        windows = cli.parse_usage(payload, gemini_only=True)
+        all_windows = cli.parse_usage(payload)
+        self.assertEqual(
+            windows,
+            {
+                name: all_windows[name]
+                for name in ("gemini", "gemini_weekly", "gemini_session")
+            },
+        )
+
+    def test_gemini_only_rejects_full_gemini_bucket_without_reset(self) -> None:
+        payload = _payload()
+        session = payload["command"]["data"]["groups"][0]["buckets"][1]
+        session["remaining_fraction"] = 1
+        del session["reset_time"]
+
+        with self.assertRaises(cli.NativeCliError):
+            cli.parse_usage(payload, gemini_only=True)
+
+
+class ProNativeReaderTests(unittest.TestCase):
+    def test_pro_executable_skips_resetless_third_party_buckets(self) -> None:
+        payload = _payload()
+        payload["response"] = "synthetic native stdout detail"
+        third_party = payload["command"]["data"]["groups"][1]
+        third_party["buckets"] = [
+            {"id": f"3p-{window}", "window": window, "remaining_fraction": 1}
+            for window in ("weekly", "5h")
+        ]
+        with self.assertRaises(cli.NativeCliError):
+            cli.parse_usage(payload)
+
+        with tempfile.TemporaryDirectory() as home:
+            launcher = Path(home) / ".local" / "bin" / "agy"
+            launcher.parent.mkdir(parents=True)
+            launcher.write_text(
+                f"#!{sys.executable}\n"
+                "import os, sys\n"
+                "assert sys.argv[1:] == ['--vivesca-profile=pro', 'usage', '--json']\n"
+                "assert os.getcwd() == '/'\n"
+                "assert sys.stdin.buffer.read() == b''\n"
+                f"print({json.dumps(payload)!r})\n"
+                "print('synthetic native stderr detail', file=sys.stderr)\n",
+                encoding="utf-8",
+            )
+            launcher.chmod(0o700)
+            result = subprocess.run(
+                [*quota.default_antigravity_command(), "--profile", "pro"],
+                env={**os.environ, "HOME": home, "PATH": home},
+                input="synthetic input that must not reach the launcher",
+                capture_output=True,
+                text=True,
+                timeout=quota.ANTIGRAVITY_HELPER_TIMEOUT_SECS,
+                check=False,
+            )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        all_windows = cli.parse_usage(_payload())
+        self.assertEqual(
+            json.loads(result.stdout),
+            {
+                name: all_windows[name]
+                for name in ("gemini", "gemini_weekly", "gemini_session")
+            },
+        )
 
 
 class LegacyNativeReaderTests(unittest.TestCase):

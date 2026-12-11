@@ -1,17 +1,16 @@
 """Bundled Antigravity (agy) usage helper.
 
-This module is the sole credential boundary for Antigravity quota. It
-discovers a same-user Antigravity.app language_server (or a running ``agy``
-CLI) from process listings, reads the CSRF token from that process's argv
-when present, POSTs to the loopback Connect RPC, and prints only the
-normalized quota windows as JSON: the tightest Gemini window, plus the
-tightest third-party (Claude/GPT) window when such a group is reported.
+Prints only normalized quota windows as JSON. The fixed native launcher
+(``~/.local/bin/agy``) owns profile resolution and authentication. The
+``--profile pro`` invocation prints only native Gemini windows and never
+falls back. The default invocation asks the native launcher first.
 
-The CSRF token never appears in argv constructed by this helper, logs,
-caches, stdout errors, exception messages, or files. The legacy reader
-uses only already-running servers and skips TLS verification only for
-127.0.0.1. The fixed native CLI launcher (``~/.local/bin/agy usage
---json``) is asked first and the local reader is only the fallback."""
+The default fallback discovers a same-user Antigravity.app language_server
+or running ``agy`` CLI and POSTs to its loopback Connect RPC. It reads the
+CSRF token from the process's argv when present, but never puts it in
+constructed argv, output, errors, logs, caches, or files. It uses only
+already-running servers and skips TLS verification only for 127.0.0.1.
+"""
 
 from __future__ import annotations
 
@@ -437,15 +436,32 @@ def fetch_from_local(
     )
 
 
-def main() -> int:
-    """Print the normalized windows, or a credential-free error."""
+def _fetch_pro_windows() -> dict:
+    # Local discovery cannot tell which profile owns a running server.
     try:
-        try:
-            payload = fetch_native_cli()
-        except NativeCliError:
-            # The native CLI is unavailable or unusable on this host;
-            # only then ask an already-running local server.
-            payload = fetch_from_local()
+        return fetch_native_cli(pro_profile=True)
+    except NativeCliError:
+        raise AntigravityUsageError(
+            "Antigravity Gemini Pro quota unavailable"
+        ) from None
+
+
+def main(argv: Sequence[str] = ()) -> int:
+    """Print the normalized windows, or a credential-free error."""
+    args = tuple(argv)
+    pro_profile = args == ("--profile", "pro")
+    if args and not pro_profile:
+        print("usage: antigravity_usage.py [--profile pro]", file=sys.stderr)
+        return 2
+    try:
+        if pro_profile:
+            payload = _fetch_pro_windows()
+        else:
+            try:
+                payload = fetch_native_cli()
+            except NativeCliError:
+                # Only the default invocation can ask an existing local server.
+                payload = fetch_from_local()
     except (AntigravityUsageError, NativeCliError) as exc:
         print(f"antigravity usage error: {exc}", file=sys.stderr)
         return 1
@@ -454,4 +470,4 @@ def main() -> int:
 
 
 if __name__ == "__main__":
-    sys.exit(main())
+    sys.exit(main(sys.argv[1:]))
