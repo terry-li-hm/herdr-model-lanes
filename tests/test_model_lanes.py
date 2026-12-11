@@ -1353,6 +1353,113 @@ class ClaudeWeeklyRefreshTests(unittest.TestCase):
         self.source.assert_called_once()
 
 
+class GrokWeeklyRefreshTests(unittest.TestCase):
+    def setUp(self) -> None:
+        directory = self.enterContext(tempfile.TemporaryDirectory())
+        self.cache = Path(directory) / quota.GROK_CACHE_FILENAME
+        self.previous = quota.GrokUsage(window(96, 4, 0), NOW - 20)
+        self.fresh = quota.GrokUsage(window(14, 86, 604_800), NOW)
+        self.source = self.enterContext(mock.patch.object(quota, "query_grok"))
+        self.source.return_value = self.fresh
+
+    def refresh_grok(
+        self, now: int, *, force: bool = False
+    ) -> tuple[quota.GrokUsage | None, bool, str | None]:
+        return quota._refresh_grok(force, self.cache, now, None)
+
+    def test_recent_balance_is_reused_before_reset_and_replaced_at_reset(self) -> None:
+        quota.save_grok_cache(self.cache, self.previous)
+
+        self.assertEqual(self.refresh_grok(NOW - 1), (self.previous, False, None))
+        self.source.assert_not_called()
+        self.assertEqual(self.refresh_grok(NOW), (self.fresh, False, None))
+        self.source.assert_called_once_with(now=NOW, grok_command=None)
+        self.assertEqual(quota.load_grok_cache(self.cache), self.fresh)
+
+    def test_recent_balance_is_replaced_just_after_reset(self) -> None:
+        quota.save_grok_cache(self.cache, self.previous)
+        fresh = replace(self.fresh, fetched_at=NOW + 1)
+        self.source.return_value = fresh
+
+        self.assertEqual(self.refresh_grok(NOW + 1), (fresh, False, None))
+        self.source.assert_called_once_with(now=NOW + 1, grok_command=None)
+
+    def test_reset_ignores_pre_reset_failure_even_if_the_old_cache_aged_out(
+        self,
+    ) -> None:
+        # At the age limit just before reset, the cache still records the boundary.
+        old = replace(self.previous, fetched_at=NOW - quota.CACHE_TTL_SECS - 1)
+        quota.save_grok_cache(self.cache, old)
+        self.source.side_effect = [quota.QuotaError("Grok offline"), self.fresh]
+
+        self.assertEqual(self.refresh_grok(NOW - 1), (old, True, "Grok offline"))
+        self.assertEqual(self.refresh_grok(NOW), (self.fresh, False, None))
+        self.assertEqual(
+            [call.kwargs["now"] for call in self.source.call_args_list], [NOW - 1, NOW]
+        )
+
+    def test_reset_failure_drops_old_balance_and_backs_off_until_retry(self) -> None:
+        quota.save_grok_cache(self.cache, self.previous)
+        self.source.side_effect = quota.QuotaError("Grok offline")
+        retry_at = NOW + quota.GROK_REFRESH_INTERVAL_SECS
+
+        self.assertEqual(self.refresh_grok(NOW), (None, False, "Grok offline"))
+        self.assertEqual(self.refresh_grok(NOW + 1), (None, False, None))
+        self.assertEqual(self.refresh_grok(retry_at - 1), (None, False, None))
+        self.source.assert_called_once_with(now=NOW, grok_command=None)
+        self.assertEqual(quota.load_grok_cache(self.cache), self.previous)
+
+        fresh = replace(self.fresh, fetched_at=retry_at)
+        self.source.side_effect = None
+        self.source.return_value = fresh
+        self.assertEqual(self.refresh_grok(retry_at), (fresh, False, None))
+        self.assertEqual(self.source.call_count, 2)
+
+    def test_force_bypasses_backoff_after_reset(self) -> None:
+        quota.save_grok_cache(self.cache, self.previous)
+        quota._save_attempt(quota._attempt_path(self.cache), NOW, unconfirmed=True)
+        fresh = replace(self.fresh, fetched_at=NOW + 1)
+        self.source.return_value = fresh
+
+        self.assertEqual(self.refresh_grok(NOW + 1, force=True), (fresh, False, None))
+        self.source.assert_called_once_with(now=NOW + 1, grok_command=None)
+
+    def test_source_reading_at_or_past_its_reset_is_not_returned_or_cached(
+        self,
+    ) -> None:
+        for reset_delta in (0, -1):
+            with self.subTest(reset_delta=reset_delta):
+                self.source.return_value = replace(
+                    self.fresh, weekly=window(95, 5, reset_delta)
+                )
+
+                self.assertEqual(
+                    self.refresh_grok(NOW, force=True),
+                    (None, False, "Grok weekly window has already ended"),
+                )
+                self.assertFalse(self.cache.exists())
+
+    def test_source_reading_without_known_reset_is_not_treated_as_ended(self) -> None:
+        unknown_reset = replace(self.fresh, weekly=window(14, 86, None))
+        self.source.return_value = unknown_reset
+
+        self.assertEqual(self.refresh_grok(NOW), (unknown_reset, False, None))
+        # The existing loader does not reuse a Grok cache without a known reset.
+        self.assertEqual(self.refresh_grok(NOW + 1), (None, False, None))
+        self.source.assert_called_once()
+
+    def test_unended_balance_is_reused_until_thirty_minutes_have_elapsed(self) -> None:
+        quota.save_grok_cache(self.cache, self.fresh)
+        refresh_at = NOW + 1_800
+        updated = quota.GrokUsage(window(30, 70, 604_800), refresh_at)
+        self.source.return_value = updated
+
+        self.assertEqual(self.refresh_grok(refresh_at - 1), (self.fresh, False, None))
+        self.source.assert_not_called()
+        self.assertEqual(self.refresh_grok(refresh_at), (updated, False, None))
+        self.source.assert_called_once_with(now=refresh_at, grok_command=None)
+
+
 def _lock_writer(state_dir: str, remaining: int) -> None:
     path = Path(state_dir) / quota.CODEX_CACHE_FILENAME
     usage = quota.CodexUsage(window(100 - remaining, remaining, 10_000), NOW, "pro")

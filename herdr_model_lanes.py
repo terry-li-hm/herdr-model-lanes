@@ -1854,9 +1854,18 @@ def _refresh_grok(
     grok_command: list[str] | None,
 ) -> tuple[GrokUsage | None, bool, str | None]:
     with _cache_lock(cache_path):
-        cached = _discard_expired(cache_path, load_grok_cache(cache_path), now)
+        cached = load_grok_cache(cache_path)
         attempt_path = _attempt_path(cache_path)
         attempt = _load_attempt(attempt_path)
+        cached_reset = cached.weekly.resets_at if cached is not None else None
+        if cached_reset is not None and cached_reset <= now:
+            # Keep the reset boundary on disk so later calls still exclude the
+            # ended balance and honor backoff only for attempts in the new week.
+            cached = None
+            if attempt.attempted_at is not None and attempt.attempted_at < cached_reset:
+                attempt = _AttemptRecord()
+        else:
+            cached = _discard_expired(cache_path, cached, now)
         fetched_at = cached.fetched_at if cached is not None else None
         freshness = max(fetched_at or 0, attempt.attempted_at or 0)
         if not force and freshness and now - freshness < GROK_REFRESH_INTERVAL_SECS:
@@ -1864,6 +1873,9 @@ def _refresh_grok(
         _save_attempt(attempt_path, now, unconfirmed=True)
         try:
             usage = query_grok(now=now, grok_command=grok_command)
+            source_reset = usage.weekly.resets_at
+            if source_reset is not None and source_reset <= now:
+                raise QuotaError("Grok weekly window has already ended")
             save_grok_cache(cache_path, usage)
         except QuotaError as exc:
             return cached, cached is not None, str(exc)
