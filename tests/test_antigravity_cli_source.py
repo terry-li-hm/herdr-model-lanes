@@ -7,6 +7,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from dataclasses import replace
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import ClassVar
@@ -318,7 +319,47 @@ class NativeParserTests(unittest.TestCase):
 
 
 class ProNativeReaderTests(unittest.TestCase):
-    def test_pro_executable_skips_resetless_third_party_buckets(self) -> None:
+    GEMINI_ONLY = quota.AntigravityUsage(
+        gemini=quota.QuotaWindow(72, 28, SESSION_RESET, 18_000),
+        fetched_at=NOW,
+        gemini_weekly=quota.QuotaWindow(29, 71, WEEK_RESET, 604_800),
+        gemini_session=quota.QuotaWindow(72, 28, SESSION_RESET, 18_000),
+    )
+
+    def setUp(self) -> None:
+        temporary = tempfile.TemporaryDirectory()
+        self.addCleanup(temporary.cleanup)
+        home = Path(temporary.name)
+        self.launcher = home / ".local" / "bin" / "agy"
+        self.launcher.parent.mkdir(parents=True)
+        self.calls = home / "calls"
+        self.cache = home / "state" / quota.ANTIGRAVITY_CACHE_FILENAME
+        self.command = [*quota.default_antigravity_command(), "--profile", "pro"]
+        self.enterContext(mock.patch.dict(os.environ, HOME=str(home), PATH=str(home)))
+
+    def _install(self, payload: dict) -> None:
+        self.launcher.write_text(
+            f"#!{sys.executable}\n"
+            "import os, sys\n"
+            f"with open({str(self.calls)!r}, 'a') as log:\n"
+            "    log.write('usage\\n')\n"
+            "assert sys.argv[1:] == ['--vivesca-profile=pro', 'usage', '--json']\n"
+            "assert os.getcwd() == '/'\n"
+            "assert sys.stdin.buffer.read() == b''\n"
+            f"print({json.dumps(payload)!r})\n"
+            "print('synthetic native stderr detail', file=sys.stderr)\n",
+            encoding="utf-8",
+        )
+        self.launcher.chmod(0o700)
+
+    def _assert_cached(self, expected: quota.AntigravityUsage) -> None:
+        self.assertEqual(
+            quota._refresh_antigravity(True, self.cache, NOW, self.command),
+            (expected, False, None),
+        )
+        self.assertEqual(quota.load_antigravity_cache(self.cache), expected)
+
+    def test_pro_executable_accepts_unused_resetless_third_party_buckets(self) -> None:
         payload = _payload()
         payload["response"] = "synthetic native stdout detail"
         third_party = payload["command"]["data"]["groups"][1]
@@ -326,42 +367,109 @@ class ProNativeReaderTests(unittest.TestCase):
             {"id": f"3p-{window}", "window": window, "remaining_fraction": 1}
             for window in ("weekly", "5h")
         ]
-        self.assertIsNone(cli.parse_usage(payload)["third_party"]["resets_at"])
+        expected = cli.parse_usage(payload)
+        for key in ("third_party", "third_party_weekly", "third_party_session"):
+            self.assertIsNone(expected[key]["resets_at"])
+        self._install(payload)
 
-        with tempfile.TemporaryDirectory() as home:
-            launcher = Path(home) / ".local" / "bin" / "agy"
-            launcher.parent.mkdir(parents=True)
-            launcher.write_text(
-                f"#!{sys.executable}\n"
-                "import os, sys\n"
-                "assert sys.argv[1:] == ['--vivesca-profile=pro', 'usage', '--json']\n"
-                "assert os.getcwd() == '/'\n"
-                "assert sys.stdin.buffer.read() == b''\n"
-                f"print({json.dumps(payload)!r})\n"
-                "print('synthetic native stderr detail', file=sys.stderr)\n",
-                encoding="utf-8",
-            )
-            launcher.chmod(0o700)
-            result = subprocess.run(
-                [*quota.default_antigravity_command(), "--profile", "pro"],
-                env={**os.environ, "HOME": home, "PATH": home},
-                input="synthetic input that must not reach the launcher",
-                capture_output=True,
-                text=True,
-                timeout=quota.ANTIGRAVITY_HELPER_TIMEOUT_SECS,
-                check=False,
-            )
+        result = subprocess.run(
+            self.command,
+            input="synthetic input that must not reach the launcher",
+            capture_output=True,
+            text=True,
+            timeout=quota.ANTIGRAVITY_HELPER_TIMEOUT_SECS,
+            check=False,
+        )
 
         self.assertEqual(result.returncode, 0, result.stderr)
         self.assertEqual(result.stderr, "")
-        all_windows = cli.parse_usage(_payload())
-        self.assertEqual(
-            json.loads(result.stdout),
-            {
-                name: all_windows[name]
-                for name in ("gemini", "gemini_weekly", "gemini_session")
-            },
+        self.assertEqual(json.loads(result.stdout), expected)
+        self.assertEqual(self.calls.read_text(encoding="ascii"), "usage\n")
+
+    def test_pro_cache_keeps_zero_weekly_and_omits_disabled_session(self) -> None:
+        payload = _payload()
+        buckets = payload["command"]["data"]["groups"][1]["buckets"]
+        buckets[0]["remaining_fraction"] = 0
+        buckets.append({"id": "3p-5h", "window": "5h", "disabled": True})
+        self._install(payload)
+
+        weekly = quota.QuotaWindow(100, 0, WEEK_RESET, 604_800)
+        self._assert_cached(
+            replace(self.GEMINI_ONLY, third_party=weekly, third_party_weekly=weekly)
         )
+
+    def test_pro_cache_keeps_distinct_enabled_third_party_session(self) -> None:
+        payload = _payload()
+        buckets = payload["command"]["data"]["groups"][1]["buckets"]
+        buckets.append(
+            {
+                "id": "3p-5h",
+                "window": "5h",
+                "disabled": False,
+                "remaining_fraction": 0.12,
+                "reset_time": "2030-01-03T00:00:00Z",
+            }
+        )
+        self._install(payload)
+
+        session = quota.QuotaWindow(88, 12, SESSION_RESET, 18_000)
+        self._assert_cached(
+            replace(
+                self.GEMINI_ONLY,
+                third_party=session,
+                third_party_weekly=quota.QuotaWindow(37, 63, WEEK_RESET, 604_800),
+                third_party_session=session,
+            )
+        )
+
+    def test_pro_cache_omits_missing_or_invalid_optional_group(self) -> None:
+        gemini, third_party = _payload()["command"]["data"]["groups"]
+        weekly = third_party["buckets"][0]
+        for label, optional_groups in (
+            ("missing", []),
+            ("invalid bucket list", [{**third_party, "buckets": None}]),
+            (
+                "malformed session beside valid weekly",
+                [{**third_party, "buckets": [weekly, {"id": "3p-5h", "window": "5h"}]}],
+            ),
+            (
+                "duplicate window even when disabled",
+                [{**third_party, "buckets": [weekly, {**weekly, "disabled": True}]}],
+            ),
+            ("duplicate groups", [third_party, third_party]),
+        ):
+            with self.subTest(label=label):
+                payload = _payload()
+                payload["command"]["data"]["groups"] = [gemini, *optional_groups]
+                self._install(payload)
+                self._assert_cached(self.GEMINI_ONLY)
+
+    def test_pro_cache_requires_valid_gemini_and_known_groups(self) -> None:
+        gemini, third_party = _payload()["command"]["data"]["groups"]
+        resetless_session = {"id": "gemini-5h", "window": "5h", "remaining_fraction": 1}
+        for label, groups in (
+            ("missing Gemini", [third_party]),
+            ("empty Gemini", [{**gemini, "buckets": []}, third_party]),
+            (
+                "malformed Gemini beside valid third party",
+                [
+                    {**gemini, "buckets": [gemini["buckets"][0], resetless_session]},
+                    third_party,
+                ],
+            ),
+            ("duplicate Gemini", [gemini, third_party, gemini]),
+            ("unknown group", [gemini, third_party, {"name": "Unknown models"}]),
+            ("unnamed group", [gemini, third_party, {"buckets": []}]),
+        ):
+            with self.subTest(label=label):
+                payload = _payload()
+                payload["command"]["data"]["groups"] = groups
+                self._install(payload)
+                self.assertEqual(
+                    quota._refresh_antigravity(True, self.cache, NOW, self.command),
+                    (None, False, "Antigravity helper failed with rc=1"),
+                )
+                self.assertFalse(self.cache.exists())
 
 
 class LegacyNativeReaderTests(unittest.TestCase):

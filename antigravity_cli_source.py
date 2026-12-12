@@ -66,7 +66,7 @@ def parse_usage(
             raise NativeCliError(_INVALID_USAGE)
         pool, prefix = _POOLS[name]
         if gemini_only and pool != "gemini":
-            # The Pro sidebar reads only Gemini; unrelated buckets may lack resets.
+            # Require a known group name without validating the optional buckets.
             continue
         buckets = group.get("buckets")
         if pool in seen_pools or not isinstance(buckets, list):
@@ -171,4 +171,13 @@ def fetch_native_cli(
         )
     except (ValueError, RecursionError):
         raise NativeCliError("Antigravity native CLI returned invalid JSON") from None
-    return parse_usage(payload, gemini_only=pro_profile)
+    if not pro_profile:
+        return parse_usage(payload)
+
+    # Pro still requires valid Gemini and a strict envelope. Once those pass,
+    # only the optional pool can fail strict parsing, and it must be omitted whole.
+    gemini_windows = parse_usage(payload, gemini_only=True)
+    try:
+        return parse_usage(payload)
+    except NativeCliError:
+        return gemini_windows

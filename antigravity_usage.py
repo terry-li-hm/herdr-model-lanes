@@ -2,9 +2,10 @@
 
 Prints only normalized quota windows as JSON. The fixed native launcher
 (``~/.local/bin/agy``) owns profile resolution and authentication. The
-``--profile pro`` invocation prints only native Gemini windows and never
-falls back. The default invocation uses only the native launcher when it
-is executable, even if the read fails.
+``--profile pro`` invocation requires native Gemini windows, includes
+validated Claude and GPT windows when available, and never falls back.
+The default invocation uses only the native launcher when it is executable,
+even if the read fails.
 
 Without an executable launcher, the default invocation discovers a same-user
 Antigravity.app language_server or running ``agy`` without ``--gemini_dir``.
