@@ -69,6 +69,60 @@ class ParseTests(unittest.TestCase):
             window["coding"]["window_seconds"], helper.FIVE_HOUR_WINDOW_SECONDS
         )
 
+    def test_fractional_durations_do_not_match_five_hour_window(self) -> None:
+        payload = json.loads((FIXTURES / "usages-five-hour-tighter.json").read_text())
+        window = payload["limits"][0]["window"]
+
+        for duration in (300.5, "300.5", "300.0000000000000000001"):
+            with self.subTest(duration=duration):
+                window["duration"] = duration
+                coding = helper.parse_usages(payload)["coding"]
+                self.assertEqual(coding["window_seconds"], helper.WEEKLY_WINDOW_SECONDS)
+
+    def test_exact_durations_match_five_hour_window(self) -> None:
+        payload = json.loads((FIXTURES / "usages-five-hour-tighter.json").read_text())
+        window = payload["limits"][0]["window"]
+        durations = (300, 300.0, "300", " \t300.0\n", "3_00", "3e2", "3.0_0e+0_2")
+
+        for duration in durations:
+            with self.subTest(duration=duration):
+                window["duration"] = duration
+                coding = helper.parse_usages(payload)["coding"]
+                self.assertEqual(
+                    coding["window_seconds"], helper.FIVE_HOUR_WINDOW_SECONDS
+                )
+
+    def test_invalid_durations_do_not_match_five_hour_window(self) -> None:
+        payload = json.loads((FIXTURES / "usages-five-hour-tighter.json").read_text())
+        window = payload["limits"][0]["window"]
+        durations = (
+            True,
+            False,
+            None,
+            [],
+            "",
+            "300 minutes",
+            "3__00",
+            "_300",
+            "300_",
+            "3._0e2",
+            "3e_2",
+            float("nan"),
+            float("inf"),
+            float("-inf"),
+            "NaN",
+            "sNaN",
+            "Infinity",
+            "-inf",
+            "1e9999",
+        )
+
+        for duration in durations:
+            with self.subTest(duration=duration):
+                window["duration"] = duration
+                coding = helper.parse_usages(payload)["coding"]
+                self.assertEqual(coding["window_seconds"], helper.WEEKLY_WINDOW_SECONDS)
+
     def test_rejects_missing_usage(self) -> None:
         with self.assertRaisesRegex(helper.KimiUsageError, "usage"):
             helper.parse_usages({"limits": []})

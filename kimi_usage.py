@@ -19,6 +19,7 @@ import sys
 import time
 import urllib.request
 from collections.abc import Callable
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 from urllib.error import URLError
 
@@ -192,6 +193,24 @@ def _window_from_detail(detail: dict, window_seconds: int) -> dict:
     }
 
 
+def _is_five_hour_duration(value: object) -> bool:
+    if isinstance(value, bool):
+        return False
+    if isinstance(value, (int, float)):
+        return value == FIVE_HOUR_MINUTES
+    if not isinstance(value, str):
+        return False
+    text = value.strip()
+    try:
+        # float enforces numeric syntax, including underscore placement. Only
+        # Decimal can confirm a candidate equals 300 without rounding.
+        if float(text) != FIVE_HOUR_MINUTES:
+            return False
+        return Decimal(text) == FIVE_HOUR_MINUTES
+    except (ValueError, InvalidOperation):
+        return False
+
+
 def _five_hour_detail(limits: object) -> dict | None:
     if not isinstance(limits, list):
         return None
@@ -202,9 +221,9 @@ def _five_hour_detail(limits: object) -> dict | None:
         detail = entry.get("detail")
         if not isinstance(window, dict) or not isinstance(detail, dict):
             continue
-        duration = _intish(window.get("duration"))
+        duration = window.get("duration")
         unit = window.get("timeUnit")
-        if duration == FIVE_HOUR_MINUTES and unit == "TIME_UNIT_MINUTE":
+        if _is_five_hour_duration(duration) and unit == "TIME_UNIT_MINUTE":
             return detail
     return None
 
