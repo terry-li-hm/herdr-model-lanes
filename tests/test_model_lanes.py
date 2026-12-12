@@ -1398,6 +1398,56 @@ class GrokWeeklyRefreshTests(unittest.TestCase):
             [call.kwargs["now"] for call in self.source.call_args_list], [NOW - 1, NOW]
         )
 
+    def test_reset_retries_after_cache_expired_before_failure(self) -> None:
+        # The cache is already past the TTL by the time the first query fails.
+        expired = replace(self.previous, fetched_at=NOW - quota.CACHE_TTL_SECS - 2)
+        quota.save_grok_cache(self.cache, expired)
+        self.source.side_effect = [quota.QuotaError("Grok offline"), self.fresh]
+
+        self.assertEqual(self.refresh_grok(NOW - 1), (None, False, "Grok offline"))
+        self.assertEqual(self.refresh_grok(NOW), (self.fresh, False, None))
+        self.assertEqual(
+            [call.kwargs["now"] for call in self.source.call_args_list], [NOW - 1, NOW]
+        )
+
+    def test_expiry_at_reset_keeps_balance_unavailable_to_delayed_call(self) -> None:
+        before_reset = NOW - 1
+        old = replace(self.previous, fetched_at=before_reset - quota.CACHE_TTL_SECS)
+        quota.save_grok_cache(self.cache, old)
+        self.source.side_effect = quota.QuotaError("Grok offline")
+
+        self.assertEqual(self.refresh_grok(before_reset), (old, True, "Grok offline"))
+        self.assertEqual(self.refresh_grok(NOW), (None, False, "Grok offline"))
+        self.assertEqual(self.refresh_grok(before_reset), (None, False, None))
+        self.assertEqual(
+            [call.kwargs["now"] for call in self.source.call_args_list],
+            [before_reset, NOW],
+        )
+
+    def test_delayed_call_does_not_serve_unexpired_balance_after_reset(self) -> None:
+        before_reset = NOW - 1
+        for age_at_reset in (quota.CACHE_TTL_SECS, 3_600):
+            with self.subTest(age_at_reset=age_at_reset):
+                old = replace(self.previous, fetched_at=NOW - age_at_reset)
+                quota.save_grok_cache(self.cache, old)
+                quota._attempt_path(self.cache).unlink(missing_ok=True)
+                self.source.reset_mock()
+                self.source.side_effect = quota.QuotaError("Grok offline")
+
+                self.assertEqual(
+                    self.refresh_grok(before_reset), (old, True, "Grok offline")
+                )
+                self.assertEqual(self.refresh_grok(NOW), (None, False, "Grok offline"))
+                self.assertEqual(self.refresh_grok(before_reset), (None, False, None))
+                self.assertEqual(quota.load_grok_cache(self.cache), old)
+                self.assertEqual(
+                    self.source.call_args_list,
+                    [
+                        mock.call(now=before_reset, grok_command=None),
+                        mock.call(now=NOW, grok_command=None),
+                    ],
+                )
+
     def test_reset_failure_drops_old_balance_and_backs_off_until_retry(self) -> None:
         quota.save_grok_cache(self.cache, self.previous)
         self.source.side_effect = quota.QuotaError("Grok offline")
@@ -1424,6 +1474,51 @@ class GrokWeeklyRefreshTests(unittest.TestCase):
         self.assertEqual(self.refresh_grok(NOW + 1, force=True), (fresh, False, None))
         self.source.assert_called_once_with(now=NOW + 1, grok_command=None)
 
+    def test_delayed_force_failure_preserves_current_week_backoff(self) -> None:
+        expired = replace(self.previous, fetched_at=NOW - quota.CACHE_TTL_SECS - 1)
+        quota.save_grok_cache(self.cache, expired)
+        self.source.side_effect = quota.QuotaError("Grok offline")
+        offline = (None, False, "Grok offline")
+
+        self.assertEqual(self.refresh_grok(NOW), offline)
+        self.assertEqual(self.refresh_grok(NOW - 1, force=True), offline)
+        self.assertEqual(
+            self.refresh_grok(NOW + quota.GROK_REFRESH_INTERVAL_SECS - 1),
+            (None, False, None),
+        )
+        self.assertEqual(
+            self.source.call_args_list, [mock.call(now=NOW, grok_command=None)] * 2
+        )
+
+    def test_delayed_force_rejects_already_ended_source_reading(self) -> None:
+        quota.save_grok_cache(self.cache, self.previous)
+        self.source.side_effect = [quota.QuotaError("Grok offline"), self.previous]
+
+        self.assertEqual(self.refresh_grok(NOW), (None, False, "Grok offline"))
+        self.assertEqual(
+            self.refresh_grok(NOW - 1, force=True),
+            (None, False, "Grok weekly window has already ended"),
+        )
+        self.assertEqual(quota.load_grok_cache(self.cache), self.previous)
+        self.assertEqual(self.source.call_count, 2)
+
+    def test_delayed_force_accepts_current_week_success_without_aging_it(self) -> None:
+        quota.save_grok_cache(self.cache, self.previous)
+        self.source.side_effect = quota.QuotaError("Grok offline")
+        self.assertEqual(self.refresh_grok(NOW), (None, False, "Grok offline"))
+
+        updated = replace(self.fresh, weekly=window(20, 80, 604_800))
+        self.source.side_effect = lambda now, grok_command: replace(
+            updated, fetched_at=now
+        )
+        self.assertEqual(self.refresh_grok(NOW - 1, force=True), (updated, False, None))
+        self.assertEqual(quota.load_grok_cache(self.cache), updated)
+        self.assertEqual(
+            self.refresh_grok(NOW + quota.GROK_REFRESH_INTERVAL_SECS - 1),
+            (updated, False, None),
+        )
+        self.assertEqual(self.source.call_count, 2)
+
     def test_source_reading_at_or_past_its_reset_is_not_returned_or_cached(
         self,
     ) -> None:
@@ -1447,6 +1542,59 @@ class GrokWeeklyRefreshTests(unittest.TestCase):
         # The existing loader does not reuse a Grok cache without a known reset.
         self.assertEqual(self.refresh_grok(NOW + 1), (None, False, None))
         self.source.assert_called_once()
+
+    def test_expiry_during_backoff_keeps_balance_unavailable_to_delayed_call(
+        self,
+    ) -> None:
+        first_attempt = NOW - 2
+        old = replace(self.previous, fetched_at=first_attempt - quota.CACHE_TTL_SECS)
+        quota.save_grok_cache(self.cache, old)
+        self.source.side_effect = [quota.QuotaError("Grok offline"), self.fresh]
+
+        # The first call can still fall back at the TTL; the next sees expiry
+        # while the failed attempt is in backoff, without starting a new one.
+        self.assertEqual(self.refresh_grok(first_attempt), (old, True, "Grok offline"))
+        self.assertEqual(self.refresh_grok(NOW - 1), (None, False, None))
+        self.assertEqual(self.refresh_grok(first_attempt), (None, False, None))
+        self.source.assert_called_once_with(now=first_attempt, grok_command=None)
+        self.assertIsNone(quota.load_grok_cache(self.cache))
+
+        self.assertEqual(self.refresh_grok(NOW), (self.fresh, False, None))
+        self.assertEqual(quota.load_grok_cache(self.cache), self.fresh)
+        self.assertEqual(
+            [call.kwargs["now"] for call in self.source.call_args_list],
+            [first_attempt, NOW],
+        )
+
+    def test_malformed_cache_does_not_bypass_backoff_at_apparent_reset(self) -> None:
+        quota._save_attempt(quota._attempt_path(self.cache), NOW - 1, unconfirmed=True)
+        for payload in (
+            '{"weekly": {"resets_at": 1700000000}}',
+            '{"expired_weekly_resets_at": "1700000000"}',
+            '{"expired_weekly_resets_at": 1700000000, "weekly": {}}',
+            (
+                '{"weekly": {"used_percent": 96, "remaining_percent": 4, '
+                '"resets_at": 1700000000}, "fetched_at": 1e309}'
+            ),
+        ):
+            with self.subTest(payload=payload):
+                self.cache.write_text(payload, encoding="utf-8")
+
+                self.assertEqual(self.refresh_grok(NOW), (None, False, None))
+        self.source.assert_not_called()
+
+    def test_expiry_during_backoff_tolerates_failure_to_save_reset(self) -> None:
+        old = replace(self.previous, fetched_at=NOW - quota.CACHE_TTL_SECS - 2)
+        quota.save_grok_cache(self.cache, old)
+        quota._save_attempt(quota._attempt_path(self.cache), NOW - 2, unconfirmed=True)
+
+        with mock.patch.object(
+            quota, "_save_json", side_effect=OSError("write failed")
+        ):
+            self.assertEqual(self.refresh_grok(NOW - 1), (None, False, None))
+
+        self.assertFalse(self.cache.exists())
+        self.source.assert_not_called()
 
     def test_unended_balance_is_reused_until_thirty_minutes_have_elapsed(self) -> None:
         quota.save_grok_cache(self.cache, self.fresh)

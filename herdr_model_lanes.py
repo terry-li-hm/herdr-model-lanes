@@ -1237,15 +1237,42 @@ def save_grok_cache(path: Path, usage: GrokUsage) -> None:
     )
 
 
-def load_grok_cache(path: Path) -> GrokUsage | None:
+_GROK_EXPIRED_RESET_FIELD = "expired_weekly_resets_at"
+
+
+def _load_grok_cache_state(path: Path) -> tuple[GrokUsage | None, int | None]:
+    """Read a balance and its reset, or just the reset of a discarded balance."""
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict):
+            return None, None
+        if _GROK_EXPIRED_RESET_FIELD in raw:
+            reset = raw[_GROK_EXPIRED_RESET_FIELD]
+            if len(raw) == 1 and type(reset) is int:
+                return None, reset
+            return None, None
         weekly = _window_from_dict(raw["weekly"], "Grok weekly")
         if weekly is None or weekly.resets_at is None:
-            return None
-        return GrokUsage(weekly, int(raw["fetched_at"]))
-    except (OSError, KeyError, TypeError, ValueError):
-        return None
+            return None, None
+        return GrokUsage(weekly, int(raw["fetched_at"])), weekly.resets_at
+    except (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        return None, None
+
+
+def load_grok_cache(path: Path) -> GrokUsage | None:
+    usage, _ = _load_grok_cache_state(path)
+    return usage
+
+
+def _discard_grok_balance(path: Path, resets_at: int) -> None:
+    try:
+        _save_json(path, {_GROK_EXPIRED_RESET_FIELD: resets_at})
+    except OSError:
+        # If the reset cannot be saved, still try to remove the expired balance.
+        try:
+            path.unlink()
+        except OSError:
+            pass
 
 
 def save_glm_cache(path: Path, usage: GlmUsage) -> None:
@@ -1262,7 +1289,7 @@ def load_glm_cache(path: Path) -> GlmUsage | None:
         if five_hour is None:
             return None
         return GlmUsage(five_hour, int(raw["fetched_at"]))
-    except (OSError, KeyError, TypeError, ValueError, QuotaError):
+    except (OSError, KeyError, TypeError, ValueError, OverflowError, QuotaError):
         return None
 
 
@@ -1854,18 +1881,27 @@ def _refresh_grok(
     grok_command: list[str] | None,
 ) -> tuple[GrokUsage | None, bool, str | None]:
     with _cache_lock(cache_path):
-        cached = load_grok_cache(cache_path)
+        cached, cached_reset = _load_grok_cache_state(cache_path)
         attempt_path = _attempt_path(cache_path)
         attempt = _load_attempt(attempt_path)
-        cached_reset = cached.weekly.resets_at if cached is not None else None
+        # A caller can sample now before waiting for the lock. The recorded
+        # attempt keeps it from moving the clock back across an observed reset.
+        if attempt.attempted_at is not None:
+            now = max(now, attempt.attempted_at)
+        if (
+            cached is not None
+            and cached_reset is not None
+            and now - cached.fetched_at > CACHE_TTL_SECS
+        ):
+            # Discard the balance even at reset or during backoff: a waiting
+            # caller may have sampled an earlier time. Keep the reset for retry.
+            _discard_grok_balance(cache_path, cached_reset)
+            cached = None
         if cached_reset is not None and cached_reset <= now:
-            # Keep the reset boundary on disk so later calls still exclude the
-            # ended balance and honor backoff only for attempts in the new week.
+            # Only attempts in the new week count toward backoff.
             cached = None
             if attempt.attempted_at is not None and attempt.attempted_at < cached_reset:
                 attempt = _AttemptRecord()
-        else:
-            cached = _discard_expired(cache_path, cached, now)
         fetched_at = cached.fetched_at if cached is not None else None
         freshness = max(fetched_at or 0, attempt.attempted_at or 0)
         if not force and freshness and now - freshness < GROK_REFRESH_INTERVAL_SECS:

@@ -398,6 +398,18 @@ class GlmTests(unittest.TestCase):
                     path.write_text(json.dumps(payload), encoding="utf-8")
                     self.assertIsNone(quota.load_glm_cache(path))
 
+    def test_idle_cache_rejects_unrepresentable_fetch_time(self) -> None:
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / quota.GLM_CACHE_FILENAME
+            # Keep the timestamp as valid JSON numeric syntax even though it overflows.
+            path.write_text(
+                '{"five_hour": {"used_percent": 0, "remaining_percent": 100, '
+                '"resets_at": null}, "fetched_at": 1e309}',
+                encoding="utf-8",
+            )
+
+            self.assertIsNone(quota.load_glm_cache(path))
+
     def test_rejects_missing_five_hour_window(self) -> None:
         with self.assertRaisesRegex(quota.QuotaError, "five_hour"):
             quota.parse_glm_usage({"five_hour": None}, fetched_at=NOW)
