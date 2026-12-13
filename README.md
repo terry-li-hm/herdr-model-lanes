@@ -294,7 +294,9 @@ fails or the invocation is invalid.
 Use `ag usage --json --providers codex claude antigravity antigravity_claude` to read only those quota rows. This skips all other provider checks. The two Antigravity rows share one reading. Without `--providers`, the report still covers all configured sources.
 
 `ag usage --plan` takes the full report and adds a read-only planning state to every row. `unknown`
-means the window is missing, stale, expired, or has no reset time. `surplus`
+means the window is missing, stale or expired. A missing reset time also gives
+`unknown`, except that a fresh, fully unused window longer than 48 hours is
+`on_pace`. `surplus`
 means a window longer than 48 hours resets within the next 48 hours and has
 a positive remaining quota share at least twice its remaining time share.
 Outside that surplus case, the Antigravity Gemini weekly window uses a flat
@@ -311,6 +313,21 @@ includes `recommendation`.
 
 Kill rule: if Herdr's plugin action log shows no `route` invocation in the
 two weeks after landing, delete the route action.
+
+### Optional local reports
+
+To show Claude weekly pace, Fable anomalies or the local API credit estimate in `ag usage --plan`, put the relevant folder names in `~/.config/herdr-model-lanes/reporting.json`. Keep this file private. These example names are invented:
+
+```json
+{
+  "claude_cache_profile": ".demo-north",
+  "credit_namespace": "demo-gold"
+}
+```
+
+The first name selects a cache under the state directory’s `profiles` folder. The second identifies the same subfolder under `~/.config` for `credit.json`, `~/.local/share` for `credit-spend.jsonl` and `~/.local/state` for `credit-exhausted.json`. Neither setting selects a login or changes how an agent starts. Do not put keys or account data in this file.
+
+Each name can have a leading dot, then a letter or digit, followed by letters, digits, dots, underscores or hyphens. Use ASCII and at most 128 characters per name. Use a regular file, not a symlink. A missing or invalid name disables only that report. A missing or unreadable file disables both. If you previously relied on built-in names, set the names locally before updating. No records need to move.
 
 ## Installation
 
