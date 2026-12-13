@@ -621,7 +621,7 @@ class HerdrPort:
         try:
             self._execute(["notification", "show", "Quota handoff prepared", "--body",
                            (f"New pane {destination_pane}, tab {destination_tab}, follows source pane {source_pane}. "
-                            "The original remains parked; Terry can request continuation."), "--sound", "none"])
+                            "The original remains parked. The owner can request continuation."), "--sound", "none"])
         except HandoffError:
             pass
 

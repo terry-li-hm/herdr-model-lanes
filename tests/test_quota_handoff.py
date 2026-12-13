@@ -34,7 +34,7 @@ LIVE = (
     NOTICE
     + "\nContinuing automatically at 4:40pm · esc to cancel · /usage-credits to continue now\n──────\n❯ \nOpus 5.5 · c\n? for shortcuts\n"
 )
-AUTHORITY = {"owner": "Terry", "provenance": "offline owner policy revision 1"}
+AUTHORITY = {"owner": "Example Owner", "provenance": "offline owner policy revision 1"}
 OAUTH = {"status": "ready", "provider": "openai-codex", "authType": "oauth"}
 CANARY = "PRIVATE-GLOBAL-HOOK-CONTEXT-NOT-FOR-DESTINATION"
 
@@ -240,7 +240,7 @@ class FakeCLI:
     def __init__(self, agent, os_port, audit):
         self.source, self.os, self.audit = copy.deepcopy(agent), os_port, audit
         self.agents = [self.source]
-        self.workspaces = [{"workspace_id": "ws1", "label": "vivesca"}]
+        self.workspaces = [{"workspace_id": "ws1", "label": "demo-space"}]
         self.live = LIVE
         self.argvs, self.created, self.started, self.prompts = [], [], [], []
         self.new = None
@@ -1191,7 +1191,7 @@ class TestEligibility(FixtureTest):
     def test_enabled_requires_owner_and_workspace(self):
         for authority, workspaces in (
             ({}, ["ws1"]),
-            ({"owner": "Terry", "provenance": ""}, ["ws1"]),
+            ({"owner": "Example Owner", "provenance": ""}, ["ws1"]),
             (AUTHORITY, []),
         ):
             self.f.config.authority, self.f.config.allowed_workspaces = (
@@ -1207,10 +1207,10 @@ class TestEligibility(FixtureTest):
         self.assertEqual(self.f.cli.argvs, [])
 
     def test_workspace_labels_resolved_from_live_list_each_invocation(self):
-        self.f.config.allowed_workspaces = ["vivesca"]
+        self.f.config.allowed_workspaces = ["demo-space"]
         self.assertEqual(self.f.engine.candidates()[0]["workspace_id"], "ws1")
         self.f.cli.workspaces = [
-            {"workspace_id": "ws-after-restart", "label": "vivesca"}
+            {"workspace_id": "ws-after-restart", "label": "demo-space"}
         ]
         self.f.cli.source["workspace_id"] = "ws-after-restart"
         self.assertEqual(
@@ -1739,6 +1739,21 @@ class TestStartup(FixtureTest):
         for safe_id in ("new-pane", "new-tab", "source-pane"):
             self.assertIn(safe_id, body)
         self.assertNotIn(CANARY, body)
+        self.assertEqual(self.f.cli.prompts, [])
+
+    def test_default_handoff_notice_does_not_name_configured_owner(self):
+        self.f.config.authority = {**AUTHORITY, "owner": "Example Owner South"}
+        self.assertEqual(self.f.event()["status"], "awaiting-confirmation")
+        notifications = [
+            args for args in self.f.cli.argvs if args[1:3] == ["notification", "show"]
+        ]
+        self.assertEqual(len(notifications), 1)
+        notice = notifications[0]
+        self.assertEqual(
+            notice[notice.index("--body") + 1],
+            "New pane new-pane, tab new-tab, follows source pane source-pane. "
+            "The original remains parked. The owner can request continuation.",
+        )
         self.assertEqual(self.f.cli.prompts, [])
 
     def test_sol_args_high_and_blank(self):
@@ -2364,6 +2379,19 @@ class TestCLI(FixtureTest):
             qh.build_parser().parse_args(["mark-public", "--pane", "p"])
         self.assertEqual(ctx.exception.code, 2)
 
+    def test_bundled_example_is_disabled_with_profiles_and_matching_authority(self):
+        example = Path(__file__).resolve().parents[1] / "handoff.example.json"
+        config = qh.HandoffConfig(**json.loads(example.read_text(encoding="utf-8")))
+        self.assertIs(config.enabled, False)
+        self.assertIs(config.observe_only, False)
+        self.assertFalse(config.authorized())
+        self.assertFalse(config.observation_authorized())
+        self.assertEqual(config.authority, config.auto_prompt_template["authority"])
+        self.assertEqual(
+            tuple(profile["name"] for profile in config.profiles()),
+            qh.CLAUDE_PROFILE_ORDER,
+        )
+
     def test_config_load_and_default_no_plugin_dirs(self):
         path = self.f.root / "config.json"
         write_json(
@@ -2641,7 +2669,7 @@ class TestPiTerminalFooter(FixtureTest):
             + "\n".join(
                 self.widget(middle="│❯ new task text                                │")
             ),
-            PI_FRIENDLY + "\n" + "\n".join(self.widget(label="vivesca")),
+            PI_FRIENDLY + "\n" + "\n".join(self.widget(label="demo-space")),
             PI_FRIENDLY + "\n" + "\n".join(self.widget(label="..")),
             PI_FRIENDLY
             + "\n"
