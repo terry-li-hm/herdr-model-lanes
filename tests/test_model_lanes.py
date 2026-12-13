@@ -1145,7 +1145,108 @@ class RefreshTests(unittest.TestCase):
         )
 
 
-class CodexWeeklyRefreshTests(unittest.TestCase):
+class _WeeklyRefreshSequences:
+    """Apply the same disk, source and timing expectations to all three readers."""
+
+    provider: str
+
+    def _save_balance(self, usage) -> None:
+        getattr(quota, f"save_{self.provider}_cache")(self.cache, usage)
+
+    def _load_balance(self):
+        return getattr(quota, f"load_{self.provider}_cache")(self.cache)
+
+    def _refresh_balance(self, now: int, *, force: bool = False):
+        return getattr(self, f"refresh_{self.provider}")(now, force=force)
+
+    def _assert_reset_only_cache(self) -> None:
+        self.assertIsNone(self._load_balance())
+        self.assertEqual(
+            json.loads(self.cache.read_text(encoding="utf-8")),
+            {"expired_weekly_resets_at": NOW},
+        )
+
+    def test_failed_refresh_after_age_expiry_keeps_only_reset_and_retries_at_it(
+        self,
+    ) -> None:
+        before_reset = NOW - 1
+        self._save_balance(
+            replace(self.previous, fetched_at=before_reset - quota.CACHE_TTL_SECS - 1)
+        )
+        self.source.side_effect = [quota.QuotaError("offline"), self.fresh]
+
+        self.assertEqual(self._refresh_balance(before_reset), (None, False, "offline"))
+        self._assert_reset_only_cache()
+        self.assertEqual(self._refresh_balance(before_reset), (None, False, None))
+        self.assertEqual(self._refresh_balance(NOW), (self.fresh, False, None))
+        self.assertEqual(self._load_balance(), self.fresh)
+        self.assertEqual(
+            [call.kwargs["now"] for call in self.source.call_args_list],
+            [before_reset, NOW],
+        )
+
+    def test_exact_ttl_fallback_expires_during_backoff_even_for_delayed_caller(
+        self,
+    ) -> None:
+        at_ttl = NOW - 2
+        old = replace(self.previous, fetched_at=at_ttl - quota.CACHE_TTL_SECS)
+        self._save_balance(old)
+        self.source.side_effect = [quota.QuotaError("offline"), self.fresh]
+
+        self.assertEqual(self._refresh_balance(at_ttl), (old, True, "offline"))
+        self.assertEqual(self._load_balance(), old)
+        self.assertEqual(self._refresh_balance(at_ttl + 1), (None, False, None))
+        self._assert_reset_only_cache()
+        self.assertEqual(self._refresh_balance(at_ttl), (None, False, None))
+        self.source.assert_called_once()
+        self.assertEqual(self._refresh_balance(NOW), (self.fresh, False, None))
+        self.assertEqual(self.source.call_count, 2)
+
+    def test_delayed_caller_cannot_revive_ended_week_or_move_attempt_back(self) -> None:
+        self._save_balance(self.previous)
+        self.source.side_effect = [quota.QuotaError("offline"), self.previous]
+
+        self.assertEqual(self._refresh_balance(NOW), (None, False, "offline"))
+        self.assertEqual(self._refresh_balance(NOW - 1), (None, False, None))
+        self.assertEqual(
+            self._refresh_balance(NOW - 1, force=True),
+            (None, False, f"{self.provider.title()} weekly window has already ended"),
+        )
+        interval = getattr(quota, f"{self.provider.upper()}_REFRESH_INTERVAL_SECS")
+        self.assertEqual(self._refresh_balance(NOW + interval - 1), (None, False, None))
+        self.assertEqual(self._load_balance(), self.previous)
+        self.assertEqual(
+            [call.kwargs["now"] for call in self.source.call_args_list], [NOW, NOW]
+        )
+        attempt = quota._attempt_path(self.cache)
+        self.assertEqual(
+            json.loads(attempt.read_text(encoding="utf-8")),
+            {"attempted_at": NOW, "failed": True},
+        )
+
+    def test_malformed_cache_cannot_supply_a_reset_that_bypasses_backoff(self) -> None:
+        self._save_balance(self.previous)
+        raw = json.loads(self.cache.read_text(encoding="utf-8"))
+        weekly = raw["weekly"]
+        quota._save_attempt(quota._attempt_path(self.cache), NOW - 1, unconfirmed=True)
+        for malformed in (
+            {"expired_weekly_resets_at": str(NOW)},
+            {"expired_weekly_resets_at": float(NOW)},
+            {"expired_weekly_resets_at": NOW, **raw},
+            {**raw, "weekly": {"resets_at": NOW}},
+            {**raw, "weekly": {**weekly, "resets_at": float(NOW)}},
+            {**raw, "weekly": {**weekly, "used_percent": True}},
+            {**raw, "fetched_at": float("inf")},
+        ):
+            with self.subTest(malformed=malformed):
+                self.cache.write_text(json.dumps(malformed), encoding="utf-8")
+                self.assertEqual(self._refresh_balance(NOW), (None, False, None))
+        self.source.assert_not_called()
+
+
+class CodexWeeklyRefreshTests(_WeeklyRefreshSequences, unittest.TestCase):
+    provider = "codex"
+
     def setUp(self) -> None:
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.cache = Path(directory) / quota.CODEX_CACHE_FILENAME
@@ -1239,7 +1340,9 @@ class CodexWeeklyRefreshTests(unittest.TestCase):
         self.source.assert_called_once()
 
 
-class ClaudeWeeklyRefreshTests(unittest.TestCase):
+class ClaudeWeeklyRefreshTests(_WeeklyRefreshSequences, unittest.TestCase):
+    provider = "claude"
+
     def setUp(self) -> None:
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.cache = Path(directory) / quota.CLAUDE_CACHE_FILENAME
@@ -1349,11 +1452,32 @@ class ClaudeWeeklyRefreshTests(unittest.TestCase):
         self.source.side_effect = quota.QuotaError("Claude offline")
 
         self.assertEqual(self.refresh_claude(NOW), (None, False, "Claude offline"))
+        self.assertIsNone(quota.load_claude_cache(self.cache))
+        self.assertEqual(
+            json.loads(self.cache.read_text(encoding="utf-8")),
+            {"expired_weekly_resets_at": old.weekly.resets_at},
+        )
+        self.source.assert_called_once()
+
+    def test_expired_stale_source_without_reset_leaves_no_marker(self) -> None:
+        old = replace(
+            self.fresh,
+            weekly=window(16, 84, None),
+            source_stale=True,
+            fetched_at=NOW - quota.CACHE_TTL_SECS - 1,
+        )
+        quota.save_claude_cache(self.cache, old)
+        self.source.side_effect = quota.QuotaError("Claude offline")
+
+        self.assertEqual(self.refresh_claude(NOW), (None, False, "Claude offline"))
         self.assertFalse(self.cache.exists())
+        self.assertEqual(self.refresh_claude(NOW + 1), (None, False, None))
         self.source.assert_called_once()
 
 
-class GrokWeeklyRefreshTests(unittest.TestCase):
+class GrokWeeklyRefreshTests(_WeeklyRefreshSequences, unittest.TestCase):
+    provider = "grok"
+
     def setUp(self) -> None:
         directory = self.enterContext(tempfile.TemporaryDirectory())
         self.cache = Path(directory) / quota.GROK_CACHE_FILENAME

@@ -90,13 +90,15 @@ import threading
 import time
 import tomllib
 from collections import deque
-from collections.abc import Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, tzinfo
 from importlib import import_module
 from pathlib import Path
-from typing import BinaryIO, NoReturn
+from typing import BinaryIO, NoReturn, TypeVar
+
+from weekly_refresh import decide_weekly_refresh, week_has_ended
 
 _PROVIDER_USAGE_MODULES = {
     "antigravity_usage",
@@ -1177,23 +1179,66 @@ def _load_reset_credit_bank(
     return CodexResetCreditBank(count, complete, non_expiring)
 
 
-def load_codex_cache(path: Path) -> CodexUsage | None:
+_WeeklyUsage = TypeVar("_WeeklyUsage", CodexUsage, ClaudeUsage, GrokUsage)
+_WEEKLY_EXPIRED_RESET_FIELD = "expired_weekly_resets_at"
+
+
+def _load_weekly_cache_state(
+    path: Path,
+    decode: Callable[[dict, QuotaWindow, int], _WeeklyUsage | None],
+) -> tuple[_WeeklyUsage | None, int | None]:
+    """Read a validated balance or the reset-only record of an expired balance."""
     try:
         raw = json.loads(path.read_text(encoding="utf-8"))
-        weekly = _window_from_dict(raw["weekly"], "Codex weekly")
-        if weekly is None or weekly.resets_at is None:
-            return None
+        if not isinstance(raw, dict):
+            return None, None
+        if _WEEKLY_EXPIRED_RESET_FIELD in raw:
+            reset = raw[_WEEKLY_EXPIRED_RESET_FIELD]
+            if len(raw) == 1 and type(reset) is int:
+                return None, reset
+            return None, None
+
+        # A malformed row must not supply a reset that clears attempt backoff.
+        weekly = raw["weekly"]
+        if not isinstance(weekly, dict):
+            return None, None
+        used = weekly["used_percent"]
+        remaining = weekly["remaining_percent"]
+        reset = weekly.get("resets_at")
         fetched_at = raw["fetched_at"]
-        credits = raw.get("reset_credits")
-        return CodexUsage(
-            weekly,
-            int(fetched_at),
-            str(raw.get("plan", "")),
-            _parse_reset_credits(credits, cached=True),
-            _load_reset_credit_bank(raw.get("reset_credit_bank"), credits, fetched_at),
-        )
-    except (OSError, KeyError, TypeError, ValueError):
+        if (
+            type(used) is not int
+            or type(remaining) is not int
+            or not 0 <= used <= 100
+            or not 0 <= remaining <= 100
+            or (reset is not None and type(reset) is not int)
+            or type(fetched_at) is not int
+        ):
+            return None, None
+        usage = decode(raw, QuotaWindow(used, remaining, reset), fetched_at)
+        return usage, reset if usage is not None else None
+    except (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
+        return None, None
+
+
+def _decode_codex_cache(
+    raw: dict, weekly: QuotaWindow, fetched_at: int
+) -> CodexUsage | None:
+    if weekly.resets_at is None:
         return None
+    credits = raw.get("reset_credits")
+    return CodexUsage(
+        weekly,
+        fetched_at,
+        str(raw.get("plan", "")),
+        _parse_reset_credits(credits, cached=True),
+        _load_reset_credit_bank(raw.get("reset_credit_bank"), credits, fetched_at),
+    )
+
+
+def load_codex_cache(path: Path) -> CodexUsage | None:
+    usage, _ = _load_weekly_cache_state(path, _decode_codex_cache)
+    return usage
 
 
 def save_claude_cache(path: Path, usage: ClaudeUsage) -> None:
@@ -1209,21 +1254,21 @@ def save_claude_cache(path: Path, usage: ClaudeUsage) -> None:
     )
 
 
+def _decode_claude_cache(
+    raw: dict, weekly: QuotaWindow, fetched_at: int
+) -> ClaudeUsage:
+    return ClaudeUsage(
+        weekly=weekly,
+        session=_window_from_dict(raw.get("session"), "Claude session"),
+        sonnet=_window_from_dict(raw.get("sonnet"), "Claude Sonnet"),
+        fetched_at=fetched_at,
+        source_stale=raw.get("source_stale") is True,
+    )
+
+
 def load_claude_cache(path: Path) -> ClaudeUsage | None:
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        weekly = _window_from_dict(raw["weekly"], "Claude weekly")
-        if weekly is None:
-            return None
-        return ClaudeUsage(
-            weekly=weekly,
-            session=_window_from_dict(raw.get("session"), "Claude session"),
-            sonnet=_window_from_dict(raw.get("sonnet"), "Claude Sonnet"),
-            fetched_at=int(raw["fetched_at"]),
-            source_stale=raw.get("source_stale") is True,
-        )
-    except (OSError, KeyError, TypeError, ValueError):
-        return None
+    usage, _ = _load_weekly_cache_state(path, _decode_claude_cache)
+    return usage
 
 
 def _attempt_path(cache_path: Path) -> Path:
@@ -1237,42 +1282,31 @@ def save_grok_cache(path: Path, usage: GrokUsage) -> None:
     )
 
 
-_GROK_EXPIRED_RESET_FIELD = "expired_weekly_resets_at"
-
-
-def _load_grok_cache_state(path: Path) -> tuple[GrokUsage | None, int | None]:
-    """Read a balance and its reset, or just the reset of a discarded balance."""
-    try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
-        if not isinstance(raw, dict):
-            return None, None
-        if _GROK_EXPIRED_RESET_FIELD in raw:
-            reset = raw[_GROK_EXPIRED_RESET_FIELD]
-            if len(raw) == 1 and type(reset) is int:
-                return None, reset
-            return None, None
-        weekly = _window_from_dict(raw["weekly"], "Grok weekly")
-        if weekly is None or weekly.resets_at is None:
-            return None, None
-        return GrokUsage(weekly, int(raw["fetched_at"])), weekly.resets_at
-    except (OSError, KeyError, TypeError, ValueError, OverflowError, RecursionError):
-        return None, None
+def _decode_grok_cache(
+    _raw: dict, weekly: QuotaWindow, fetched_at: int
+) -> GrokUsage | None:
+    if weekly.resets_at is None:
+        return None
+    return GrokUsage(weekly, fetched_at)
 
 
 def load_grok_cache(path: Path) -> GrokUsage | None:
-    usage, _ = _load_grok_cache_state(path)
+    usage, _ = _load_weekly_cache_state(path, _decode_grok_cache)
     return usage
 
 
-def _discard_grok_balance(path: Path, resets_at: int) -> None:
-    try:
-        _save_json(path, {_GROK_EXPIRED_RESET_FIELD: resets_at})
-    except OSError:
-        # If the reset cannot be saved, still try to remove the expired balance.
+def _discard_weekly_balance(path: Path, resets_at: int | None) -> None:
+    if resets_at is not None:
         try:
-            path.unlink()
+            _save_json(path, {_WEEKLY_EXPIRED_RESET_FIELD: resets_at})
+            return
         except OSError:
+            # Still remove the expired balance if its reset cannot be saved.
             pass
+    try:
+        path.unlink()
+    except OSError:
+        pass
 
 
 def save_glm_cache(path: Path, usage: GlmUsage) -> None:
@@ -1801,40 +1835,74 @@ def clear_all(herdr_bin: str = "herdr") -> None:
 # ---------------------------------------------------------------------------
 
 
+def _weekly_source_is_stale(usage: CodexUsage | ClaudeUsage | GrokUsage | None) -> bool:
+    return isinstance(usage, ClaudeUsage) and usage.source_stale
+
+
+def _refresh_weekly(
+    force: bool,
+    cache_path: Path,
+    now: int,
+    *,
+    provider: str,
+    refresh_interval: int,
+    decode: Callable[[dict, QuotaWindow, int], _WeeklyUsage | None],
+    query: Callable[[int], _WeeklyUsage],
+    save: Callable[[Path, _WeeklyUsage], None],
+) -> tuple[_WeeklyUsage | None, bool, str | None]:
+    with _cache_lock(cache_path):
+        cached, cached_reset = _load_weekly_cache_state(cache_path, decode)
+        attempt_path = _attempt_path(cache_path)
+        attempt = _load_attempt(attempt_path)
+        decision = decide_weekly_refresh(
+            now=now,
+            fetched_at=cached.fetched_at if cached is not None else None,
+            resets_at=cached_reset,
+            attempted_at=attempt.attempted_at,
+            attempt_unconfirmed=attempt.unconfirmed,
+            force=force,
+            refresh_interval=refresh_interval,
+            cache_ttl=CACHE_TTL_SECS,
+        )
+        # Strip aged balances even during backoff, but retain recent ended
+        # rows on disk so their reset still governs the next attempt.
+        if decision.discard_expired_balance:
+            _discard_weekly_balance(cache_path, cached_reset)
+        if not decision.use_cached_balance:
+            cached = None
+        if not decision.should_refresh:
+            stale = decision.stale_from_attempt or _weekly_source_is_stale(cached)
+            return cached, stale, None
+
+        now = decision.effective_now
+        _save_attempt(attempt_path, now, unconfirmed=True)
+        try:
+            usage = query(now)
+            if week_has_ended(usage.weekly.resets_at, now):
+                raise QuotaError(f"{provider} weekly window has already ended")
+            save(cache_path, usage)
+        except QuotaError as exc:
+            return cached, cached is not None, str(exc)
+        _save_attempt(attempt_path, now)
+        return usage, _weekly_source_is_stale(usage), None
+
+
 def _refresh_codex(
     force: bool,
     cache_path: Path,
     now: int,
     codex_bin: str,
 ) -> tuple[CodexUsage | None, bool, str | None]:
-    with _cache_lock(cache_path):
-        cached = load_codex_cache(cache_path)
-        attempt_path = _attempt_path(cache_path)
-        attempt = _load_attempt(attempt_path)
-        cached_reset = cached.weekly.resets_at if cached is not None else None
-        if cached_reset is not None and cached_reset <= now:
-            # Keep the reset boundary on disk for later calls, but neither the
-            # old balance nor a pre-reset attempt counts in the new window.
-            cached = None
-            if attempt.attempted_at is not None and attempt.attempted_at < cached_reset:
-                attempt = _AttemptRecord()
-        else:
-            cached = _discard_expired(cache_path, cached, now)
-        fetched_at = cached.fetched_at if cached is not None else None
-        freshness = max(fetched_at or 0, attempt.attempted_at or 0)
-        if not force and freshness and now - freshness < CODEX_REFRESH_INTERVAL_SECS:
-            return cached, attempt.leaves_cache_stale(fetched_at), None
-        _save_attempt(attempt_path, now, unconfirmed=True)
-        try:
-            usage = query_codex(now=now, codex_bin=codex_bin)
-            source_reset = usage.weekly.resets_at
-            if source_reset is not None and source_reset <= now:
-                raise QuotaError("Codex weekly window has already ended")
-            save_codex_cache(cache_path, usage)
-        except QuotaError as exc:
-            return cached, cached is not None, str(exc)
-        _save_attempt(attempt_path, now)
-        return usage, False, None
+    return _refresh_weekly(
+        force,
+        cache_path,
+        now,
+        provider="Codex",
+        refresh_interval=CODEX_REFRESH_INTERVAL_SECS,
+        decode=_decode_codex_cache,
+        query=lambda now: query_codex(now=now, codex_bin=codex_bin),
+        save=save_codex_cache,
+    )
 
 
 def _refresh_claude(
@@ -1843,35 +1911,16 @@ def _refresh_claude(
     now: int,
     claude_command: list[str] | None,
 ) -> tuple[ClaudeUsage | None, bool, str | None]:
-    with _cache_lock(cache_path):
-        cached = load_claude_cache(cache_path)
-        attempt_path = _attempt_path(cache_path)
-        attempt = _load_attempt(attempt_path)
-        cached_reset = cached.weekly.resets_at if cached is not None else None
-        if cached_reset is not None and cached_reset <= now:
-            # Keep the reset boundary on disk, but neither the ended balance
-            # nor a pre-reset attempt counts in the new week.
-            cached = None
-            if attempt.attempted_at is not None and attempt.attempted_at < cached_reset:
-                attempt = _AttemptRecord()
-        else:
-            cached = _discard_expired(cache_path, cached, now)
-        fetched_at = cached.fetched_at if cached is not None else None
-        freshness = max(fetched_at or 0, attempt.attempted_at or 0)
-        if not force and freshness and now - freshness < CLAUDE_REFRESH_INTERVAL_SECS:
-            source_stale = cached.source_stale if cached is not None else False
-            return cached, source_stale or attempt.leaves_cache_stale(fetched_at), None
-        _save_attempt(attempt_path, now, unconfirmed=True)
-        try:
-            usage = query_claude(now=now, claude_command=claude_command)
-            source_reset = usage.weekly.resets_at
-            if source_reset is not None and source_reset <= now:
-                raise QuotaError("Claude weekly window has already ended")
-            save_claude_cache(cache_path, usage)
-        except QuotaError as exc:
-            return cached, cached is not None, str(exc)
-        _save_attempt(attempt_path, now)
-        return usage, usage.source_stale, None
+    return _refresh_weekly(
+        force,
+        cache_path,
+        now,
+        provider="Claude",
+        refresh_interval=CLAUDE_REFRESH_INTERVAL_SECS,
+        decode=_decode_claude_cache,
+        query=lambda now: query_claude(now=now, claude_command=claude_command),
+        save=save_claude_cache,
+    )
 
 
 def _refresh_grok(
@@ -1880,43 +1929,16 @@ def _refresh_grok(
     now: int,
     grok_command: list[str] | None,
 ) -> tuple[GrokUsage | None, bool, str | None]:
-    with _cache_lock(cache_path):
-        cached, cached_reset = _load_grok_cache_state(cache_path)
-        attempt_path = _attempt_path(cache_path)
-        attempt = _load_attempt(attempt_path)
-        # A caller can sample now before waiting for the lock. The recorded
-        # attempt keeps it from moving the clock back across an observed reset.
-        if attempt.attempted_at is not None:
-            now = max(now, attempt.attempted_at)
-        if (
-            cached is not None
-            and cached_reset is not None
-            and now - cached.fetched_at > CACHE_TTL_SECS
-        ):
-            # Discard the balance even at reset or during backoff: a waiting
-            # caller may have sampled an earlier time. Keep the reset for retry.
-            _discard_grok_balance(cache_path, cached_reset)
-            cached = None
-        if cached_reset is not None and cached_reset <= now:
-            # Only attempts in the new week count toward backoff.
-            cached = None
-            if attempt.attempted_at is not None and attempt.attempted_at < cached_reset:
-                attempt = _AttemptRecord()
-        fetched_at = cached.fetched_at if cached is not None else None
-        freshness = max(fetched_at or 0, attempt.attempted_at or 0)
-        if not force and freshness and now - freshness < GROK_REFRESH_INTERVAL_SECS:
-            return cached, attempt.leaves_cache_stale(fetched_at), None
-        _save_attempt(attempt_path, now, unconfirmed=True)
-        try:
-            usage = query_grok(now=now, grok_command=grok_command)
-            source_reset = usage.weekly.resets_at
-            if source_reset is not None and source_reset <= now:
-                raise QuotaError("Grok weekly window has already ended")
-            save_grok_cache(cache_path, usage)
-        except QuotaError as exc:
-            return cached, cached is not None, str(exc)
-        _save_attempt(attempt_path, now)
-        return usage, False, None
+    return _refresh_weekly(
+        force,
+        cache_path,
+        now,
+        provider="Grok",
+        refresh_interval=GROK_REFRESH_INTERVAL_SECS,
+        decode=_decode_grok_cache,
+        query=lambda now: query_grok(now=now, grok_command=grok_command),
+        save=save_grok_cache,
+    )
 
 
 def _refresh_glm(
