@@ -973,7 +973,8 @@ class ScopedUsageTests(HermeticUsageTests):
         self.assertEqual(self.calls, {name: [False] for name in self.calls})
 
 
-MAIN_PROFILE = ".claude-account6"
+MAIN_PROFILE = ".demo-north"
+OTHER_PROFILE = ".demo-south"
 WEEK = quota.ROUTE_WINDOW_SECONDS
 # Observed at NOW with half a week left: an exactly representable 50.0 percent.
 HALF_WEEK_RESET = NOW + WEEK // 2
@@ -990,8 +991,15 @@ class ClaudeMainPaceTests(HermeticUsageTests):
 
     def setUp(self) -> None:
         super().setUp()
-        self.state = Path(self.tmp.name)
+        self.state = Path(self.tmp.name) / "state"
+        self.state.mkdir()
+        self.enterContext(
+            mock.patch.dict(os.environ, {"HERDR_PLUGIN_STATE_DIR": str(self.state)})
+        )
         self.profile = self.state / "profiles" / MAIN_PROFILE
+        self.reporting = self.home / ".config/herdr-model-lanes/reporting.json"
+        self.reporting.parent.mkdir(parents=True)
+        self.write_json(self.reporting, {"claude_cache_profile": MAIN_PROFILE})
 
     def seed(
         self,
@@ -1206,17 +1214,50 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         other = self.seed(
             overall=11,
             fable=11,
-            profile_dir=self.state / "profiles" / ".claude-account3",
+            profile_dir=self.state / "profiles" / OTHER_PROFILE,
         )
         self.assertIsNotNone(other)
 
-        with mock.patch.dict(
-            os.environ, {"CLAUDE_CONFIG_DIR": "/elsewhere/.claude-account3"}
-        ):
+        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": str(other)}):
             pace = self.pace_json()
 
         self.assertEqual(pace["overall"]["utilization"], 60.0)
         self.assertEqual(pace["fable"]["utilization"], 30.0)
+
+    def test_configured_profile_switches_pace_and_anomaly_together(self) -> None:
+        for name, utilization in ((MAIN_PROFILE, 31), (OTHER_PROFILE, 62)):
+            directory = self.state / "profiles" / name
+            self.seed(overall=utilization, fable=20, profile_dir=directory)
+            snapshot = self.anomaly_snapshot(observed_delta_pct=utilization)
+            self.write_json(
+                directory / "fable-reconcile.json", {"last_anomaly": snapshot}
+            )
+
+        for name, utilization in ((MAIN_PROFILE, 31), (OTHER_PROFILE, 62)):
+            with self.subTest(name=name):
+                self.write_json(self.reporting, {"claude_cache_profile": name})
+                encoded = self.run_plan("--json")
+                payload = json.loads(encoded)
+                self.assertEqual(
+                    payload["claude_main_pace"]["overall"]["utilization"], utilization
+                )
+                self.assertEqual(
+                    payload["fable_anomaly"]["observed_delta_pct"], utilization
+                )
+                self.assertNotIn(name, encoded)
+
+    def test_unavailable_home_disables_pace_and_anomaly(self) -> None:
+        self.seed(overall=60, fable=30)
+        self.write_json(
+            self.profile / "fable-reconcile.json",
+            {"last_anomaly": self.anomaly_snapshot()},
+        )
+        with mock.patch.object(Path, "home", side_effect=RuntimeError):
+            self.assertEqual(
+                quota.read_claude_main_pace(self.state, NOW),
+                quota.ClaudeMainPace(None, None),
+            )
+            self.assertIsNone(quota.read_fable_anomaly(self.state, NOW))
 
     def test_direct_main_profile_state_dir_is_used(self) -> None:
         self.seed(overall=60, fable=30)
@@ -1233,12 +1274,12 @@ class ClaudeMainPaceTests(HermeticUsageTests):
         self.seed(
             overall=60,
             fable=30,
-            profile_dir=self.state / "profiles" / ".claude-account3",
+            profile_dir=self.state / "profiles" / OTHER_PROFILE,
         )
         self.seed(overall=60, fable=30, profile_dir=self.state / "profile-abc123")
 
         for direct in (
-            self.state / "profiles" / ".claude-account3",
+            self.state / "profiles" / OTHER_PROFILE,
             self.state / "profile-abc123",
             self.state / "profiles",
         ):
@@ -1850,10 +1891,16 @@ class CreditPoolRowTests(HermeticUsageTests):
     """
 
     LABEL = "Claude API credit (Cr)"
+    NAMESPACE = "demo-gold"
 
     def setUp(self) -> None:
         super().setUp()
-        self.home.mkdir()
+        self.reporting = self.home / ".config/herdr-model-lanes/reporting.json"
+        self.reporting.parent.mkdir(parents=True)
+        self.write_reporting(credit_namespace=self.NAMESPACE)
+
+    def write_reporting(self, **fields) -> None:
+        self.reporting.write_text(json.dumps(fields), encoding="utf-8")
 
     @staticmethod
     def epoch(day: str) -> int:
@@ -1915,16 +1962,154 @@ class CreditPoolRowTests(HermeticUsageTests):
     # -- where the files are and when the row is absent ----------------
 
     def test_paths_resolve_through_one_home(self) -> None:
-        paths = quota.credit_pool_paths(self.home)
-
-        self.assertEqual(
-            (paths.config, paths.ledger, paths.marker),
-            (
-                self.home / ".config" / "vivesca" / "credit.json",
-                self.home / ".local" / "share" / "vivesca" / "credit-spend.jsonl",
-                self.home / ".local" / "state" / "vivesca" / "credit-exhausted.json",
-            ),
+        ambient_home = self.home / "ambient"
+        ambient_config = ambient_home / ".config"
+        ambient_reporting = ambient_config / "herdr-model-lanes/reporting.json"
+        ambient_reporting.parent.mkdir(parents=True)
+        ambient_reporting.write_text('{"credit_namespace": "decoy"}', encoding="utf-8")
+        self.enterContext(mock.patch.object(Path, "home", return_value=ambient_home))
+        self.enterContext(
+            mock.patch.dict(os.environ, {"XDG_CONFIG_HOME": str(ambient_config)})
         )
+        local = self.home / ".local"
+        for namespace, spend in ((self.NAMESPACE, 8), (".demo_silver", 17)):
+            with self.subTest(namespace=namespace):
+                self.write_reporting(credit_namespace=namespace)
+                paths = quota.credit_pool_paths(self.home)
+                self.assertEqual(
+                    (paths.config, paths.ledger, paths.marker),
+                    (
+                        self.home / ".config" / namespace / "credit.json",
+                        local / "share" / namespace / "credit-spend.jsonl",
+                        local / "state" / namespace / "credit-exhausted.json",
+                    ),
+                )
+                self.write_config(self.normal_config())
+                self.write_ledger({"ts": NOW, "cost": spend})
+                self.assertEqual(
+                    quota.read_credit_pool(self.home).left_usd, 100 - spend
+                )
+                self.write_marker()
+                self.assertEqual(quota.read_credit_pool(self.home).left_usd, 0)
+
+    def test_absent_or_malformed_reporting_document_disables_credit(self) -> None:
+        self.write_config(self.normal_config())
+        self.reporting.rename(self.reporting.with_suffix(".unused"))
+        self.assertIsNone(quota.credit_pool_paths(self.home))
+        self.assert_row_omitted()
+        for payload in (
+            b"{",
+            b"[]",
+            b"\xff",
+            b'{"credit_namespace": NaN}',
+            json.dumps(
+                {"credit_namespace": self.NAMESPACE, "pad": "x" * 65_536}
+            ).encode(),
+        ):
+            with self.subTest(payload=payload[:40]):
+                self.reporting.write_bytes(payload)
+                self.assertIsNone(quota.credit_pool_paths(self.home))
+                self.assertIsNone(quota.read_credit_pool(self.home))
+
+    def test_missing_or_invalid_field_leaves_the_other_source_enabled(self) -> None:
+        self.write_config(self.normal_config())
+        state = Path(self.tmp.name)
+        cache = state / "profiles" / MAIN_PROFILE / "claude-statusline.json"
+        cache.parent.mkdir(parents=True)
+        cache.write_text(
+            json.dumps(
+                {
+                    "captured_at": NOW,
+                    "seven_day": {"utilization": 31, "resets_at": HALF_WEEK_RESET},
+                }
+            ),
+            encoding="utf-8",
+        )
+        for fields in ({}, {"claude_cache_profile": f"./{MAIN_PROFILE}"}):
+            self.write_reporting(credit_namespace=self.NAMESPACE, **fields)
+            self.assertIsNone(quota.read_claude_main_pace(state, NOW).overall)
+            self.assertEqual(quota.read_credit_pool(self.home).left_usd, 100)
+        for fields in ({}, {"credit_namespace": f"../{self.NAMESPACE}"}):
+            self.write_reporting(claude_cache_profile=MAIN_PROFILE, **fields)
+            self.assertIsNone(quota.read_credit_pool(self.home))
+            self.assertEqual(
+                quota.read_claude_main_pace(state, NOW).overall.utilization, 31
+            )
+
+    def test_reporting_accepts_only_ascii_basenames_up_to_128_characters(self) -> None:
+        for name in (
+            None,
+            5,
+            "",
+            ".",
+            "..demo",
+            "./demo",
+            "/demo",
+            "demo/other",
+            "~demo",
+            "demo\\other",
+            "demo\n",
+            "démo",
+            "-demo",
+            "_demo",
+            "d" * 129,
+        ):
+            with self.subTest(name=name):
+                self.write_reporting(credit_namespace=name)
+                self.assertIsNone(quota.credit_pool_paths(self.home))
+        name = ".A" + "0._-" * 31 + "z9"
+        self.write_reporting(credit_namespace=name)
+        self.assertEqual(quota.credit_pool_paths(self.home).config.parent.name, name)
+
+    def test_linked_and_special_reporting_sources_are_refused(self) -> None:
+        signal.alarm(5)
+        self.addCleanup(signal.alarm, 0)
+        for kind in ("directory-link", "file-link", "fifo"):
+            with self.subTest(kind=kind):
+                home = self.home / kind
+                directory = home / ".config/herdr-model-lanes"
+                directory.parent.mkdir(parents=True)
+                if kind == "directory-link":
+                    directory.symlink_to(self.reporting.parent)
+                else:
+                    directory.mkdir()
+                    path = directory / "reporting.json"
+                    if kind == "file-link":
+                        path.symlink_to(self.reporting)
+                    else:
+                        os.mkfifo(path)
+                self.assertIsNone(quota.credit_pool_paths(home))
+        signal.alarm(0)
+
+    def test_linked_and_special_credit_data_is_unavailable(self) -> None:
+        signal.alarm(5)
+        self.addCleanup(signal.alarm, 0)
+        for source in ("config", "ledger"):
+            for kind in ("directory-link", "file-link", "fifo"):
+                with self.subTest(source=source, kind=kind):
+                    namespace = f"demo-{source}-{kind}"
+                    self.write_reporting(credit_namespace=namespace)
+                    self.write_config(self.normal_config())
+                    self.write_ledger({"ts": NOW, "cost": 20})
+                    path = getattr(quota.credit_pool_paths(self.home), source)
+                    if kind == "directory-link":
+                        path = path.parent
+                    target = path.rename(path.with_suffix(".saved"))
+                    if kind == "fifo":
+                        os.mkfifo(path)
+                    else:
+                        path.symlink_to(target)
+                    self.assertIsNone(quota.read_credit_pool(self.home))
+        signal.alarm(0)
+
+    def test_dangling_link_marker_still_means_spent(self) -> None:
+        self.write_config(self.normal_config())
+        marker = quota.credit_pool_paths(self.home).marker
+        marker.parent.mkdir(parents=True)
+        marker.symlink_to(marker.with_suffix(".missing"))
+
+        self.assertEqual(quota.read_credit_pool(self.home).left_usd, 0)
+        self.assertEqual(self.credit_provider()["state"], "spent")
 
     def test_no_config_omits_the_row_without_error(self) -> None:
         self.write_ledger({"ts": "2023-11-10T12:00:00Z", "cost": 20})

@@ -77,10 +77,12 @@ if __name__ == "__main__" and sys.argv[1:3] == ["ag", "cockpit"]:
     sys.exit(cockpit_command(sys.argv[3:]))
 
 import fcntl
+import io
 import json
 import math
 import os
 import queue
+import re
 import select
 import shlex
 import stat
@@ -91,7 +93,7 @@ import time
 import tomllib
 from collections import deque
 from collections.abc import Callable, Iterable, Iterator
-from contextlib import contextmanager
+from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, tzinfo
 from importlib import import_module
@@ -136,7 +138,6 @@ TOKEN_TTL_MS = 2 * 60 * 60 * 1000
 CODEX_CACHE_FILENAME = "codex-quota.json"
 CODEX_RESET_HISTORY_FILENAME = "codex-reset-history.jsonl"
 CLAUDE_CACHE_FILENAME = "claude-quota.json"
-CLAUDE_MAIN_PROFILE_DIRNAME = ".claude-account6"
 CLAUDE_MAIN_PROFILES_DIRNAME = "profiles"
 CLAUDE_STATUSLINE_CACHE_FILENAME = "claude-statusline.json"
 CLAUDE_SCOPED_CACHE_FILENAME = "claude-scoped-limit.json"
@@ -2855,20 +2856,84 @@ def collect_usage(
     return rows
 
 
-def _claude_main_profile_dir(state_dir: Path) -> Path | None:
-    """Resolve the main Claude profile cache directory, refusing symlinks.
+@contextmanager
+def _open_report_directory(home: Path, directory: Path) -> Iterator[int]:
+    """Open each directory beneath home without allowing links to redirect reads."""
+    flags = os.O_RDONLY | os.O_DIRECTORY
+    fd = os.open(home, flags)
+    try:
+        # Pin each parent while opening its child so a replaced path cannot redirect us.
+        for name in directory.relative_to(home).parts:
+            child = os.open(name, flags | os.O_NOFOLLOW, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        yield fd
+    finally:
+        os.close(fd)
 
-    Only ``<state_dir>/profiles/<main account>`` is consulted, or the
-    state dir itself when it already is that exact path. Symlinked
-    ``profiles`` or profile directories, and any other direct profile
-    dir, are unavailable so a caller's profile setting or a planted link
-    cannot redirect the reading into another profile.
+
+def _open_report_file(path: Path | str, *, dir_fd: int | None = None) -> BinaryIO:
+    """Open a regular report file without following a link or waiting on a FIFO."""
+    fd = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=dir_fd)
+    try:
+        if not stat.S_ISREG(os.fstat(fd).st_mode):
+            raise OSError("report source is not a regular file")
+        return os.fdopen(fd, "rb")
+    except BaseException:
+        os.close(fd)
+        raise
+
+
+def _read_small_report_file(handle: BinaryIO) -> bytes | None:
+    payload = handle.read(CLAUDE_PACE_CACHE_MAX_BYTES + 1)
+    return payload if len(payload) <= CLAUDE_PACE_CACHE_MAX_BYTES else None
+
+
+def _reporting_basename(home: Path, field: str) -> str | None:
+    """Read only the requested name; an invalid sibling does not disable it."""
+    directory = home / ".config" / "herdr-model-lanes"
+    try:
+        with (
+            _open_report_directory(home, directory) as fd,
+            _open_report_file("reporting.json", dir_fd=fd) as handle,
+        ):
+            payload = _read_small_report_file(handle)
+        if payload is None:
+            return None
+        document = json.loads(
+            payload.decode("utf-8"), parse_constant=_reject_json_constant
+        )
+    except (OSError, ValueError, RecursionError):
+        return None
+    name = document.get(field) if isinstance(document, dict) else None
+    if (
+        isinstance(name, str)
+        and len(name) <= 128
+        and re.fullmatch(r"\.?[A-Za-z0-9][A-Za-z0-9._-]*", name)
+    ):
+        return name
+    return None
+
+
+def _claude_main_profile_dir(state_dir: Path) -> Path | None:
+    """Resolve only the locally configured Claude profile, refusing symlinks.
+
+    Consult ``<state_dir>/profiles/<configured name>`` or the state dir
+    itself when it already is that exact path. Another direct profile dir
+    or a link in place of ``profiles`` or the chosen profile is unavailable.
     """
+    try:
+        home = Path.home()
+    except (OSError, RuntimeError):
+        return None
+    profile_name = _reporting_basename(home, "claude_cache_profile")
+    if profile_name is None:
+        return None
     base = Path(os.path.normpath(state_dir))
     parent = Path(os.path.dirname(base))
     if parent.name == CLAUDE_MAIN_PROFILES_DIRNAME:
         # A direct profile state dir: only the exact main profile is ours.
-        if base.name != CLAUDE_MAIN_PROFILE_DIRNAME:
+        if base.name != profile_name:
             return None
         try:
             if not stat.S_ISDIR(parent.lstat().st_mode):
@@ -2887,7 +2952,7 @@ def _claude_main_profile_dir(state_dir: Path) -> Path | None:
                 return None
         except OSError:
             return None
-        target = profiles / CLAUDE_MAIN_PROFILE_DIRNAME
+        target = profiles / profile_name
     try:
         info = target.lstat()
     except OSError:
@@ -2899,31 +2964,11 @@ def _claude_main_profile_dir(state_dir: Path) -> Path | None:
 
 def _read_pace_cache_file(path: Path) -> bytes | None:
     """Bounded, symlink-refusing, nonblocking read of a small cache file."""
-    flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
     try:
-        fd = os.open(path, flags)
+        with _open_report_file(path) as handle:
+            return _read_small_report_file(handle)
     except OSError:
         return None
-    try:
-        info = os.fstat(fd)
-        if not stat.S_ISREG(info.st_mode):
-            return None
-        chunks: list[bytes] = []
-        remaining = CLAUDE_PACE_CACHE_MAX_BYTES + 1
-        while remaining > 0:
-            chunk = os.read(fd, min(remaining, 8192))
-            if not chunk:
-                break
-            chunks.append(chunk)
-            remaining -= len(chunk)
-        payload = b"".join(chunks)
-    except OSError:
-        return None
-    finally:
-        os.close(fd)
-    if len(payload) > CLAUDE_PACE_CACHE_MAX_BYTES:
-        return None
-    return payload
 
 
 def _load_pace_document(path: Path) -> object:
@@ -3190,12 +3235,15 @@ def _claude_main_pace_payload(pace: ClaudeMainPace) -> dict:
 # ---------------------------------------------------------------------------
 
 
-def credit_pool_paths(home: Path) -> CreditPoolPaths:
-    """Resolve the config, spend ledger, and exhaustion marker under ``home``."""
+def credit_pool_paths(home: Path) -> CreditPoolPaths | None:
+    """Resolve all three credit files under ``home`` with the same namespace."""
+    namespace = _reporting_basename(home, "credit_namespace")
+    if namespace is None:
+        return None
     return CreditPoolPaths(
-        config=home / ".config" / "vivesca" / "credit.json",
-        ledger=home / ".local" / "share" / "vivesca" / "credit-spend.jsonl",
-        marker=home / ".local" / "state" / "vivesca" / "credit-exhausted.json",
+        config=home / ".config" / namespace / "credit.json",
+        ledger=home / ".local" / "share" / namespace / "credit-spend.jsonl",
+        marker=home / ".local" / "state" / namespace / "credit-exhausted.json",
     )
 
 
@@ -3256,6 +3304,11 @@ def _credit_line_cost(line: str, cycle_start: int) -> float:
     return cost
 
 
+def _open_credit_local_directory(path: Path) -> AbstractContextManager[int]:
+    # The ledger and marker both live at home/.local/<kind>/<namespace>/<file>.
+    return _open_report_directory(path.parents[3], path.parent)
+
+
 def _credit_spend(path: Path, cycle_start: int) -> float | None:
     """Sum this cycle's costs; None when the ledger exists but cannot be read.
 
@@ -3263,10 +3316,14 @@ def _credit_spend(path: Path, cycle_start: int) -> float | None:
     """
     total = 0.0
     try:
-        with path.open("r", encoding="utf-8") as handle:
-            for line in handle:
+        with (
+            _open_credit_local_directory(path) as fd,
+            _open_report_file(path.name, dir_fd=fd) as handle,
+            io.TextIOWrapper(handle, encoding="utf-8") as text,
+        ):
+            for line in text:
                 total += _credit_line_cost(line, cycle_start)
-    except (FileNotFoundError, NotADirectoryError):
+    except FileNotFoundError:
         return 0.0
     except (OSError, UnicodeDecodeError):
         return None
@@ -3274,18 +3331,15 @@ def _credit_spend(path: Path, cycle_start: int) -> float | None:
 
 
 def _credit_marker_present(path: Path) -> bool:
-    """True when the exhaustion marker exists; an unreadable one still counts.
-
-    ``O_NONBLOCK`` keeps a misplaced FIFO from blocking the plan; only a
-    path that cannot exist at all reads as absent.
-    """
+    """Only a missing marker is clear; never open or follow the marker itself."""
     try:
-        fd = os.open(path, os.O_RDONLY | getattr(os, "O_NONBLOCK", 0))
-    except (FileNotFoundError, NotADirectoryError):
+        with _open_credit_local_directory(path) as fd:
+            os.stat(path.name, dir_fd=fd, follow_symlinks=False)
+    except FileNotFoundError:
         return False
     except OSError:
+        # If we cannot check the marker safely, don't infer credit is available.
         return True
-    os.close(fd)
     return True
 
 
@@ -3297,8 +3351,14 @@ def read_credit_pool(home: Path) -> CreditPool | None:
     cannot be read. Dates are ``YYYY-MM-DD`` taken as midnight UTC.
     """
     paths = credit_pool_paths(home)
+    if paths is None:
+        return None
     try:
-        document = json.loads(paths.config.read_text(encoding="utf-8"))
+        with (
+            _open_report_directory(home, paths.config.parent) as fd,
+            _open_report_file(paths.config.name, dir_fd=fd) as handle,
+        ):
+            document = json.loads(handle.read().decode("utf-8"))
     except (OSError, ValueError, RecursionError):
         return None
     if not isinstance(document, dict):
