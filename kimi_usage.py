@@ -211,23 +211,6 @@ def _is_five_hour_duration(value: object) -> bool:
         return False
 
 
-def _five_hour_detail(limits: object) -> dict | None:
-    if not isinstance(limits, list):
-        return None
-    for entry in limits:
-        if not isinstance(entry, dict):
-            continue
-        window = entry.get("window")
-        detail = entry.get("detail")
-        if not isinstance(window, dict) or not isinstance(detail, dict):
-            continue
-        duration = window.get("duration")
-        unit = window.get("timeUnit")
-        if _is_five_hour_duration(duration) and unit == "TIME_UNIT_MINUTE":
-            return detail
-    return None
-
-
 def parse_usages(payload: dict) -> dict:
     """Normalize a Kimi Code usages payload to the tightest coding window."""
     if not isinstance(payload, dict):
@@ -235,14 +218,37 @@ def parse_usages(payload: dict) -> dict:
     usage = payload.get("usage")
     if not isinstance(usage, dict):
         raise KimiUsageError("usages response has no usage object")
-    candidates = [_window_from_detail(usage, WEEKLY_WINDOW_SECONDS)]
-    five_hour = _five_hour_detail(payload.get("limits"))
-    if five_hour is not None:
-        candidates.append(_window_from_detail(five_hour, FIVE_HOUR_WINDOW_SECONDS))
-    picked = min(
-        candidates,
-        key=lambda item: (item["remaining_fraction"], -item["window_seconds"]),
+    picked = _window_from_detail(usage, WEEKLY_WINDOW_SECONDS)
+    picked_key = (
+        picked["remaining_fraction"],
+        -picked["window_seconds"],
     )
+    limits = payload.get("limits")
+    if isinstance(limits, list):
+        for entry in limits:
+            if not isinstance(entry, dict):
+                continue
+            window = entry.get("window")
+            detail = entry.get("detail")
+            if not isinstance(window, dict) or not isinstance(detail, dict):
+                continue
+            duration = window.get("duration")
+            unit = window.get("timeUnit")
+            if not (
+                _is_five_hour_duration(duration)
+                and unit == "TIME_UNIT_MINUTE"
+            ):
+                continue
+            candidate = _window_from_detail(
+                detail, FIVE_HOUR_WINDOW_SECONDS
+            )
+            candidate_key = (
+                candidate["remaining_fraction"],
+                -candidate["window_seconds"],
+            )
+            if candidate_key < picked_key:
+                picked = candidate
+                picked_key = candidate_key
     return {
         "coding": {
             "used_percent": picked["used_percent"],

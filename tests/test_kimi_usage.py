@@ -48,6 +48,20 @@ def isolated_lookup(
 
 
 class ParseTests(unittest.TestCase):
+    @staticmethod
+    def _detail(remaining: int, reset_hour: int) -> dict:
+        return {
+            "limit": 1_000,
+            "remaining": remaining,
+            "resetTime": f"2030-01-01T{reset_hour:02}:00:00Z",
+        }
+
+    def _five_hour_limit(self, remaining: int, reset_hour: int) -> dict:
+        return {
+            "window": {"duration": 300, "timeUnit": "TIME_UNIT_MINUTE"},
+            "detail": self._detail(remaining, reset_hour),
+        }
+
     def test_equal_windows_prefer_weekly(self) -> None:
         payload = json.loads((FIXTURES / "usages-weekly.json").read_text())
 
@@ -68,6 +82,95 @@ class ParseTests(unittest.TestCase):
         self.assertEqual(
             window["coding"]["window_seconds"], helper.FIVE_HOUR_WINDOW_SECONDS
         )
+
+    def test_tightest_five_hour_window_wins_in_either_order_without_mutation(
+        self,
+    ) -> None:
+        loose = self._five_hour_limit(500, 1)
+        tight = self._five_hour_limit(200, 2)
+        for limits in ([loose, tight], [tight, loose]):
+            with self.subTest(first_reset=limits[0]["detail"]["resetTime"]):
+                payload = {"usage": self._detail(800, 3), "limits": limits}
+                before = json.loads(json.dumps(payload))
+
+                coding = helper.parse_usages(payload)["coding"]
+
+                self.assertEqual(
+                    coding,
+                    {
+                        "used_percent": 80,
+                        "remaining_percent": 20,
+                        "resets_at": "2030-01-01T02:00:00Z",
+                        "window_seconds": helper.FIVE_HOUR_WINDOW_SECONDS,
+                    },
+                )
+                self.assertEqual(payload, before)
+
+    def test_compares_remaining_fractions_before_rounding_percentages(self) -> None:
+        # The week and both short windows round to 30% remaining.
+        payload = {
+            "usage": self._detail(304, 3),
+            "limits": [self._five_hour_limit(303, 1), self._five_hour_limit(301, 2)],
+        }
+
+        coding = helper.parse_usages(payload)["coding"]
+
+        self.assertEqual(coding["remaining_percent"], 30)
+        self.assertEqual(coding["resets_at"], "2030-01-01T02:00:00Z")
+
+    def test_week_wins_when_both_five_hour_windows_tie_it(self) -> None:
+        payload = {
+            "usage": self._detail(300, 3),
+            "limits": [self._five_hour_limit(300, 1), self._five_hour_limit(300, 2)],
+        }
+
+        coding = helper.parse_usages(payload)["coding"]
+
+        self.assertEqual(coding["window_seconds"], helper.WEEKLY_WINDOW_SECONDS)
+        self.assertEqual(coding["resets_at"], "2030-01-01T03:00:00Z")
+
+    def test_first_five_hour_window_wins_when_both_tie_below_week(self) -> None:
+        for first_hour, second_hour in ((1, 2), (2, 1)):
+            with self.subTest(first_hour=first_hour):
+                first = self._five_hour_limit(300, first_hour)
+                second = self._five_hour_limit(300, second_hour)
+                payload = {"usage": self._detail(800, 3), "limits": [first, second]}
+
+                coding = helper.parse_usages(payload)["coding"]
+
+                self.assertEqual(
+                    coding["window_seconds"], helper.FIVE_HOUR_WINDOW_SECONDS
+                )
+                self.assertEqual(coding["resets_at"], first["detail"]["resetTime"])
+
+    def test_malformed_matching_detail_raises_even_after_zero_remaining(self) -> None:
+        exhausted = self._five_hour_limit(0, 1)
+        malformed = {"window": exhausted["window"], "detail": {}}
+        payload = {"usage": self._detail(800, 3), "limits": [exhausted, malformed]}
+
+        with self.assertRaisesRegex(
+            helper.KimiUsageError, "no usable limit and remaining"
+        ):
+            helper.parse_usages(payload)
+
+    def test_skips_unrelated_limits_before_matching_window(self) -> None:
+        matching = self._five_hour_limit(200, 1)
+        window = matching["window"]
+        payload = {
+            "usage": self._detail(800, 3),
+            "limits": [
+                None,
+                {"window": None, "detail": {}},
+                {"window": window, "detail": None},
+                {"window": {**window, "duration": 301}, "detail": {}},
+                {"window": {**window, "timeUnit": "TIME_UNIT_SECOND"}, "detail": {}},
+                matching,
+            ],
+        }
+
+        coding = helper.parse_usages(payload)["coding"]
+
+        self.assertEqual(coding["resets_at"], "2030-01-01T01:00:00Z")
 
     def test_fractional_durations_do_not_match_five_hour_window(self) -> None:
         payload = json.loads((FIXTURES / "usages-five-hour-tighter.json").read_text())
