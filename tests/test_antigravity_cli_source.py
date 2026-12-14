@@ -736,6 +736,18 @@ class LegacyNativeReaderTests(unittest.TestCase):
     def test_native_fixture_reads_through_helper_and_query_path(self) -> None:
         self._assert_native_fixture_usage(NATIVE_FIXTURE.read_text(encoding="utf-8"))
 
+    def test_native_fixture_after_reset_is_rejected_without_caching(self) -> None:
+        self._install(NATIVE_FIXTURE.read_text(encoding="utf-8"))
+        rows = quota.collect_usage(False, self.state, NOW, providers=POOLS)
+
+        error = "gemini window has already ended"
+        self.assertEqual(
+            [(row.name, row.window, row.error) for row in rows],
+            [("antigravity", None, error), ("antigravity_claude", None, error)],
+        )
+        self.assertIsNone(quota.load_antigravity_cache(self.cache))
+        self._assert_calls(1)
+
     def test_missing_third_party_resets_keep_ordinary_usage(self) -> None:
         payload = json.loads(NATIVE_FIXTURE.read_text(encoding="utf-8"))
         groups = payload["command"]["data"]["groups"]
@@ -787,7 +799,8 @@ class LegacyNativeReaderTests(unittest.TestCase):
         )
         self.assertTrue(helper.probe_available())
 
-        rows = quota.collect_usage(False, self.state, NOW, providers=POOLS)
+        fixture_now = self.NATIVE_SESSION_RESET - 1
+        rows = quota.collect_usage(False, self.state, fixture_now, providers=POOLS)
 
         gemini = quota.QuotaWindow(2, 98, self.NATIVE_SESSION_RESET, 18_000)
         unused = quota.QuotaWindow(0, 100, None, 604_800)
@@ -802,7 +815,7 @@ class LegacyNativeReaderTests(unittest.TestCase):
             quota.load_antigravity_cache(self.cache),
             quota.AntigravityUsage(
                 gemini,
-                NOW,
+                fixture_now,
                 unused,
                 gemini_weekly=quota.QuotaWindow(
                     2, 98, self.NATIVE_WEEKLY_RESET, 604_800

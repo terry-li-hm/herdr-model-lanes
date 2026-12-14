@@ -1948,22 +1948,16 @@ def _refresh_glm(
     now: int,
     glm_command: list[str] | None,
 ) -> tuple[GlmUsage | None, bool, str | None]:
-    with _cache_lock(cache_path):
-        cached = _discard_expired(cache_path, load_glm_cache(cache_path), now)
-        attempt_path = _attempt_path(cache_path)
-        attempt = _load_attempt(attempt_path)
-        fetched_at = cached.fetched_at if cached is not None else None
-        freshness = max(fetched_at or 0, attempt.attempted_at or 0)
-        if not force and freshness and now - freshness < GLM_REFRESH_INTERVAL_SECS:
-            return cached, attempt.leaves_cache_stale(fetched_at), None
-        _save_attempt(attempt_path, now, unconfirmed=True)
-        try:
-            usage = query_glm(now=now, glm_command=glm_command)
-            save_glm_cache(cache_path, usage)
-        except QuotaError as exc:
-            return cached, cached is not None, str(exc)
-        _save_attempt(attempt_path, now)
-        return usage, False, None
+    return _refresh_five_minute(
+        force,
+        cache_path,
+        now,
+        window_keys=("five_hour",),
+        refresh_interval=GLM_REFRESH_INTERVAL_SECS,
+        load=load_glm_cache,
+        query=lambda now: query_glm(now=now, glm_command=glm_command),
+        save=save_glm_cache,
+    )
 
 
 def _refresh_antigravity(
@@ -1972,25 +1966,150 @@ def _refresh_antigravity(
     now: int,
     antigravity_command: list[str] | None,
 ) -> tuple[AntigravityUsage | None, bool, str | None]:
-    with _cache_lock(cache_path):
-        cached = _discard_expired(cache_path, load_antigravity_cache(cache_path), now)
-        attempt_path = _attempt_path(cache_path)
-        attempt = _load_attempt(attempt_path)
-        fetched_at = cached.fetched_at if cached is not None else None
-        freshness = max(fetched_at or 0, attempt.attempted_at or 0)
+    return _refresh_five_minute(
+        force,
+        cache_path,
+        now,
+        window_keys=ANTIGRAVITY_WINDOW_KEYS,
+        refresh_interval=ANTIGRAVITY_REFRESH_INTERVAL_SECS,
+        load=load_antigravity_cache,
+        query=lambda now: query_antigravity(
+            now=now, antigravity_command=antigravity_command
+        ),
+        save=save_antigravity_cache,
+    )
+
+
+_FiveMinuteUsage = TypeVar("_FiveMinuteUsage", GlmUsage, AntigravityUsage)
+_EXPIRED_WINDOW_RESETS_FIELD = "expired_window_resets_at"
+
+
+def _window_resets(
+    usage: GlmUsage | AntigravityUsage, window_keys: tuple[str, ...]
+) -> dict[str, int]:
+    resets = {}
+    for key in window_keys:
+        window = getattr(usage, key)
+        if window is not None and window.resets_at is not None:
+            resets[key] = window.resets_at
+    return resets
+
+
+def _load_five_minute_cache_state(
+    path: Path,
+    window_keys: tuple[str, ...],
+    load: Callable[[Path], _FiveMinuteUsage | None],
+) -> tuple[_FiveMinuteUsage | None, dict[str, int]]:
+    # Reserve the timing marker before calling the normal loaders, which tolerate
+    # extra fields. A mixed record must not supply either balances or resets.
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError, RecursionError):
+        return None, {}
+    if not isinstance(raw, dict):
+        return None, {}
+    if _EXPIRED_WINDOW_RESETS_FIELD in raw:
+        resets = raw[_EXPIRED_WINDOW_RESETS_FIELD]
         if (
-            not force
-            and freshness
-            and now - freshness < ANTIGRAVITY_REFRESH_INTERVAL_SECS
+            len(raw) == 1
+            and isinstance(resets, dict)
+            and all(
+                key in window_keys and type(reset) is int
+                for key, reset in resets.items()
+            )
         ):
-            return cached, attempt.leaves_cache_stale(fetched_at), None
-        _save_attempt(attempt_path, now, unconfirmed=True)
+            return None, resets
+        return None, {}
+
+    cached = load(path)
+    if cached is None:
+        return None, {}
+    return cached, _window_resets(cached, window_keys)
+
+
+def _load_five_minute_attempt(path: Path) -> _AttemptRecord:
+    # Match _load_attempt's record rules, but only a missing file is a cold start.
+    try:
+        raw = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(raw, dict) or raw.get("source") is not None:
+            return _AttemptRecord()
+        return _AttemptRecord(int(raw["attempted_at"]), raw.get("failed") is True)
+    except (FileNotFoundError, KeyError, TypeError, ValueError):
+        return _AttemptRecord()
+
+
+def _refresh_five_minute(
+    force: bool,
+    cache_path: Path,
+    now: int,
+    *,
+    window_keys: tuple[str, ...],
+    refresh_interval: int,
+    load: Callable[[Path], _FiveMinuteUsage | None],
+    query: Callable[[int], _FiveMinuteUsage],
+    save: Callable[[Path, _FiveMinuteUsage], None],
+) -> tuple[_FiveMinuteUsage | None, bool, str | None]:
+    with _cache_lock(cache_path):
+        cached, resets = _load_five_minute_cache_state(cache_path, window_keys, load)
+        attempt_path = _attempt_path(cache_path)
+        attempt_error = None
         try:
-            usage = query_antigravity(now=now, antigravity_command=antigravity_command)
-            save_antigravity_cache(cache_path, usage)
-        except QuotaError as exc:
-            return cached, cached is not None, str(exc)
-        _save_attempt(attempt_path, now)
+            attempt = _load_five_minute_attempt(attempt_path)
+        except OSError as exc:
+            # Without the recorded clock, only TTL eviction at supplied now is safe.
+            attempt_error = str(exc) or type(exc).__name__
+            attempt = _AttemptRecord()
+        if attempt.attempted_at is not None:
+            now = max(now, attempt.attempted_at)
+
+        # The latest crossed boundary subsumes earlier ones for backoff. Keep
+        # every later reset on disk, even when no usable primary survives.
+        ended = {
+            key: reset for key, reset in resets.items() if week_has_ended(reset, now)
+        }
+        decision = decide_weekly_refresh(
+            now=now,
+            fetched_at=cached.fetched_at if cached is not None else None,
+            resets_at=max(ended.values(), default=None),
+            attempted_at=attempt.attempted_at,
+            attempt_unconfirmed=attempt.unconfirmed,
+            force=force,
+            refresh_interval=refresh_interval,
+            cache_ttl=CACHE_TTL_SECS,
+        )
+        if decision.discard_expired_balance:
+            try:
+                _save_json(cache_path, {_EXPIRED_WINDOW_RESETS_FIELD: resets})
+            except OSError:
+                # A delayed caller could still see the balance at the TTL boundary.
+                _discard_expired(cache_path, cached, now)
+            cached = None
+        if attempt_error is not None:
+            return None, False, attempt_error
+
+        if cached is not None and ended:
+            # A reset invalidates only its own window, not the live siblings.
+            if isinstance(cached, GlmUsage):
+                cached = None
+            else:
+                cached = replace(cached, **dict.fromkeys(ended))
+                if cached.gemini is None and cached.third_party is None:
+                    cached = None
+
+        if not decision.should_refresh:
+            stale = cached is not None and attempt.leaves_cache_stale(cached.fetched_at)
+            return cached, stale, None
+
+        try:
+            _save_attempt(attempt_path, now, unconfirmed=True)
+            usage = query(now)
+            for key, reset in _window_resets(usage, window_keys).items():
+                if week_has_ended(reset, now):
+                    raise QuotaError(f"{key} window has already ended")
+            save(cache_path, usage)
+            _save_attempt(attempt_path, now)
+        except (QuotaError, OSError) as exc:
+            return cached, cached is not None, str(exc) or type(exc).__name__
         return usage, False, None
 
 
