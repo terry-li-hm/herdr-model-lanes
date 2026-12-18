@@ -96,6 +96,7 @@ from collections.abc import Callable, Iterable, Iterator
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, tzinfo
+from decimal import Decimal, localcontext
 from importlib import import_module
 from pathlib import Path
 from typing import BinaryIO, NoReturn, TypeVar
@@ -361,8 +362,10 @@ class CreditPoolPaths:
 class CreditPool:
     """Prepaid Claude API credit for one cycle, estimated from local files only."""
 
-    cap_usd: float
-    left_usd: float
+    # Money is exact decimal text from the JSON files, never binary floats,
+    # so the balance does not depend on the order the charges were summed in.
+    cap_usd: Decimal
+    left_usd: Decimal
     cycle_start: int
     refill: int
 
@@ -3368,13 +3371,50 @@ def credit_pool_paths(home: Path) -> CreditPoolPaths | None:
 
 def _credit_number(value: object) -> float | None:
     """A finite, non-bool number as a float; None for anything else."""
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
+    exact = _credit_decimal(value)
+    if exact is None:
         return None
     try:
-        number = float(value)
+        return float(exact)
     except OverflowError:
         return None
-    return number if math.isfinite(number) else None
+
+
+def _credit_decimal(value: object) -> Decimal | None:
+    """A finite, non-bool JSON number as an exact Decimal; None for anything else.
+
+    Ledger and config decimals are parsed straight from their text, so a
+    ``0.02`` charge is exactly 2 cents. A float, when one reaches us, converts
+    to its exact binary value rather than through its shortest repr.
+    """
+    if isinstance(value, bool) or not isinstance(value, (int, float, Decimal)):
+        return None
+    try:
+        number = value if isinstance(value, Decimal) else Decimal(value)
+    except (OverflowError, ValueError):
+        return None
+    if not number.is_finite():
+        return None
+    # Beyond the float range the dollars could never be printed or emitted
+    # as JSON, and the subtraction below would need astronomically many
+    # digits; such a number is unusable, like the float it would overflow.
+    return number if math.isfinite(float(number)) else None
+
+
+@contextmanager
+def _credit_exact_arithmetic() -> Iterator[None]:
+    # Decimal results only round when they exceed the context precision. Every
+    # accepted number is within the float range, so a thousand digits cover
+    # any sum of them down to the smallest sub-cent fraction exactly, while
+    # keeping a hostile literal such as 1e99999999999999999 cheap to round.
+    with localcontext() as context:
+        context.prec = 1000
+        yield
+
+
+def _json_decimal(text: str) -> Decimal:
+    # json.loads' parse_float hook: keep the decimal literal instead of a float.
+    return Decimal(text)
 
 
 def _credit_date(value: object) -> int | None:
@@ -3408,18 +3448,19 @@ def _credit_ledger_ts(value: object) -> int | None:
     return int(parsed.timestamp())
 
 
-def _credit_line_cost(line: str, cycle_start: int) -> float:
+def _credit_line_cost(line: str, cycle_start: int) -> Decimal:
     """What one ledger line charges this cycle; 0 for every skipped line."""
     try:
-        row = json.loads(line)
-    except (ValueError, RecursionError):
-        return 0.0
+        row = json.loads(line, parse_float=_json_decimal)
+    except (ValueError, RecursionError, ArithmeticError):
+        # ArithmeticError: a decimal literal too extreme for Decimal to hold.
+        return Decimal(0)
     if not isinstance(row, dict) or row.get("fallback") is not None:
-        return 0.0
-    cost = _credit_number(row.get("cost"))
+        return Decimal(0)
+    cost = _credit_decimal(row.get("cost"))
     ts = _credit_ledger_ts(row.get("ts"))
     if cost is None or ts is None or ts < cycle_start:
-        return 0.0
+        return Decimal(0)
     return cost
 
 
@@ -3428,12 +3469,13 @@ def _open_credit_local_directory(path: Path) -> AbstractContextManager[int]:
     return _open_report_directory(path.parents[3], path.parent)
 
 
-def _credit_spend(path: Path, cycle_start: int) -> float | None:
-    """Sum this cycle's costs; None when the ledger exists but cannot be read.
+def _credit_spend(path: Path, cycle_start: int) -> Decimal | None:
+    """Sum this cycle's costs exactly; None when the ledger cannot be read.
 
-    A missing ledger is a cycle with no recorded spend, not an error.
+    A missing ledger is a cycle with no recorded spend, not an error. The
+    caller holds ``_credit_exact_arithmetic`` so the sum never rounds.
     """
-    total = 0.0
+    total = Decimal(0)
     try:
         with (
             _open_credit_local_directory(path) as fd,
@@ -3443,7 +3485,7 @@ def _credit_spend(path: Path, cycle_start: int) -> float | None:
             for line in text:
                 total += _credit_line_cost(line, cycle_start)
     except FileNotFoundError:
-        return 0.0
+        return Decimal(0)
     except (OSError, UnicodeDecodeError):
         return None
     return total
@@ -3477,26 +3519,35 @@ def read_credit_pool(home: Path) -> CreditPool | None:
             _open_report_directory(home, paths.config.parent) as fd,
             _open_report_file(paths.config.name, dir_fd=fd) as handle,
         ):
-            document = json.loads(handle.read().decode("utf-8"))
-    except (OSError, ValueError, RecursionError):
+            document = json.loads(
+                handle.read().decode("utf-8"), parse_float=_json_decimal
+            )
+    except (OSError, ValueError, RecursionError, ArithmeticError):
         return None
     if not isinstance(document, dict):
         return None
-    cap_usd = _credit_number(document.get("cap_usd"))
+    cap_usd = _credit_decimal(document.get("cap_usd"))
     cycle_start = _credit_date(document.get("cycle_start"))
     refill = _credit_date(document.get("refill"))
-    if cap_usd is None or cap_usd <= 0 or cycle_start is None or refill is None:
+    if (
+        cap_usd is None
+        or cap_usd <= 0
+        or float(cap_usd) <= 0
+        or cycle_start is None
+        or refill is None
+    ):
         return None
     if refill <= cycle_start:
         return None
     if _credit_marker_present(paths.marker):
         # The marker outranks the ledger: nothing is left until the refill.
-        left_usd = 0.0
+        left_usd = Decimal(0)
     else:
-        spend = _credit_spend(paths.ledger, cycle_start)
-        if spend is None:
-            return None
-        left_usd = min(cap_usd, max(0.0, cap_usd - spend))
+        with _credit_exact_arithmetic():
+            spend = _credit_spend(paths.ledger, cycle_start)
+            if spend is None:
+                return None
+            left_usd = min(cap_usd, max(Decimal(0), cap_usd - spend))
     return CreditPool(cap_usd, left_usd, cycle_start, refill)
 
 
@@ -3518,7 +3569,8 @@ def credit_usage_row(pool: CreditPool) -> UsageRow:
     The window is the cycle, so ``usage_plan_state`` applies the same
     expired guard as every other row and ``--json`` keeps its shape.
     """
-    remaining_percent = round(pool.left_usd / pool.cap_usd * 100)
+    with _credit_exact_arithmetic():
+        remaining_percent = round(pool.left_usd / pool.cap_usd * 100)
     window = QuotaWindow(
         used_percent=100 - remaining_percent,
         remaining_percent=remaining_percent,
@@ -3537,7 +3589,8 @@ def credit_usage_row(pool: CreditPool) -> UsageRow:
 
 def _format_credit_pool(pool: CreditPool, now: int) -> str:
     """Dollars left of the cap, then time to refill, like the other rows."""
-    dollars = f"${round(pool.left_usd)} of ${round(pool.cap_usd)}"
+    with _credit_exact_arithmetic():
+        dollars = f"${round(pool.left_usd)} of ${round(pool.cap_usd)}"
     return f"{CREDIT_ROW_LABEL} {dollars} · {_countdown(pool.refill, now)}"
 
 
@@ -3545,10 +3598,11 @@ def _credit_plan_state(pool: CreditPool, seconds_to_refill: int) -> str:
     """spent with nothing left; surplus near a refill with plenty left; else on_pace."""
     if pool.left_usd <= 0:
         return "spent"
-    if (
-        seconds_to_refill < SURPLUS_RESET_WINDOW_SECS
-        and pool.left_usd * 100 > CREDIT_SURPLUS_MIN_LEFT_PERCENT * pool.cap_usd
-    ):
+    with _credit_exact_arithmetic():
+        strictly_above_ten_percent = (
+            pool.left_usd * 100 > CREDIT_SURPLUS_MIN_LEFT_PERCENT * pool.cap_usd
+        )
+    if seconds_to_refill < SURPLUS_RESET_WINDOW_SECS and strictly_above_ten_percent:
         return "surplus"
     return "on_pace"
 
@@ -3698,8 +3752,12 @@ def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
                     provider["session_remaining_percent"] = session.remaining_percent
                     provider["session_resets_at"] = session.resets_at
             if row.credit_pool is not None:
-                provider["remaining_usd"] = round(row.credit_pool.left_usd, 2)
-                provider["cap_usd"] = row.credit_pool.cap_usd
+                # Cents as a float for JSON; the Decimal itself is not serializable.
+                with _credit_exact_arithmetic():
+                    provider["remaining_usd"] = float(
+                        round(row.credit_pool.left_usd, 2)
+                    )
+                provider["cap_usd"] = float(row.credit_pool.cap_usd)
             if row.name == "codex":
                 provider["available_reset_credits"] = len(codex_credits)
                 provider["next_reset_credit_expires_at"] = (

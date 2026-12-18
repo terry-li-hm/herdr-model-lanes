@@ -8,6 +8,7 @@ import socket
 import tempfile
 import unittest
 from datetime import UTC, datetime
+from itertools import permutations
 from pathlib import Path
 from unittest import mock
 
@@ -2363,6 +2364,140 @@ class CreditPoolRowTests(HermeticUsageTests):
                     f"{self.LABEL} {dollars} · {countdown} [{state}] (local estimate)",
                 )
                 self.assertEqual(self.credit_provider()["state"], state)
+
+    def test_balance_and_state_do_not_depend_on_charge_order(self) -> None:
+        # Both the 10% surplus boundary ($10 left -> on_pace) and the $0 spent
+        # boundary ($0 left -> spent) must hold for every charge ordering,
+        # along with exact quarter-dollar controls.
+        self.write_config(
+            self.normal_config(cycle_start="2023-11-01", refill="2023-11-16")
+        )
+        scenarios = (
+            ([0.02, 0.02, 89.96], "$10 of $100", "on_pace", 10.0, 10),
+            ([0.02, 0.02, 99.96], "$0 of $100", "spent", 0.0, 0),
+            ([0.25, 0.25, 89.50], "$10 of $100", "on_pace", 10.0, 10),
+            ([0.25, 0.25, 99.50], "$0 of $100", "spent", 0.0, 0),
+        )
+        for base_costs, dollars, state, remaining_usd, remaining_percent in scenarios:
+            for costs in dict.fromkeys(permutations(base_costs)):
+                with self.subTest(costs=costs):
+                    self.write_ledger(
+                        *(
+                            {"ts": "2023-11-12T00:00:00Z", "cost": cost}
+                            for cost in costs
+                        )
+                    )
+
+                    out = self.run_plan()
+                    self.assertEqual(
+                        self.credit_line(out),
+                        f"{self.LABEL} {dollars} · 1d1h [{state}] (local estimate)",
+                    )
+                    provider = self.credit_provider()
+                    self.assertEqual(provider["state"], state)
+                    self.assertEqual(provider["remaining_usd"], remaining_usd)
+                    self.assertEqual(provider["remaining_percent"], remaining_percent)
+                    # Neither on_pace nor spent joins a surplus recommendation.
+                    self.assertNotIn(self.LABEL, out.splitlines()[-1])
+
+    def test_sub_cent_amounts_around_the_ten_percent_boundary_stay_distinct(
+        self,
+    ) -> None:
+        # Sub-cent differences around both 10% left ($90 spent) and $0 left
+        # ($100 spent) must remain distinct rather than rounding entries to cents.
+        self.write_config(
+            self.normal_config(cycle_start="2023-11-01", refill="2023-11-16")
+        )
+        # (spent, exact left, printed dollars, state, JSON remaining_usd)
+        cases = (
+            (89.999, "10.001", "$10 of $100", "surplus", 10.0),
+            (89.9999, "10.0001", "$10 of $100", "surplus", 10.0),
+            (90, "10", "$10 of $100", "on_pace", 10.0),
+            (90.0001, "9.9999", "$10 of $100", "on_pace", 10.0),
+            (90.001, "9.999", "$10 of $100", "on_pace", 10.0),
+            (99.9999, "0.0001", "$0 of $100", "on_pace", 0.0),
+            (100, "0", "$0 of $100", "spent", 0.0),
+            (100.0001, "0", "$0 of $100", "spent", 0.0),
+        )
+        for spent, left, dollars, state, remaining_usd in cases:
+            with self.subTest(spent=spent):
+                self.write_ledger({"ts": "2023-11-12T00:00:00Z", "cost": spent})
+                self.assertEqual(
+                    quota.read_credit_pool(self.home).left_usd, quota.Decimal(left)
+                )
+
+                self.assertEqual(
+                    self.credit_line(self.run_plan()),
+                    f"{self.LABEL} {dollars} · 1d1h [{state}] (local estimate)",
+                )
+                provider = self.credit_provider()
+                self.assertEqual(provider["state"], state)
+                self.assertEqual(provider["remaining_usd"], remaining_usd)
+
+    def test_sub_cent_charges_sum_exactly_in_any_order(self) -> None:
+        self.write_config(
+            self.normal_config(cycle_start="2023-11-01", refill="2023-11-16")
+        )
+        # 10,000 charges of a tenth of a cent sum to exactly $1, so $9 is left.
+        charges = [{"ts": "2023-11-12T00:00:00Z", "cost": 0.0001}] * 10_000
+        for label, ledger in (
+            ("small first", charges + [{"ts": "2023-11-12T00:00:00Z", "cost": 90}]),
+            ("large first", [{"ts": "2023-11-12T00:00:00Z", "cost": 90}] + charges),
+        ):
+            with self.subTest(label=label):
+                self.write_ledger(*ledger)
+
+                pool = quota.read_credit_pool(self.home)
+                self.assertEqual(pool.left_usd, quota.Decimal("9"))
+                self.assertEqual(self.credit_provider()["state"], "on_pace")
+                self.assertEqual(self.credit_provider()["remaining_usd"], 9.0)
+
+    def test_extreme_and_invalid_ledger_numbers_never_raise(self) -> None:
+        self.write_config(self.normal_config())
+        self.write_ledger(
+            '{"ts": "2023-11-12T00:00:00Z", "cost": 1e999999999999999999999}',
+            '{"ts": "2023-11-12T00:00:00Z", "cost": -1e-999999999999999999999}',
+            '{"ts": "2023-11-12T00:00:00Z", "cost": 1e400}',
+            '{"ts": "2023-11-12T00:00:00Z", "cost": 1e-400}',
+            '{"ts": "2023-11-12T00:00:00Z", "cost": NaN}',
+            '{"ts": "2023-11-12T00:00:00Z", "cost": Infinity}',
+            '{"ts": "2023-11-12T00:00:00Z", "cost": -Infinity}',
+            '{"ts": "2023-11-12T00:00:00Z", "cost": true}',
+            '{"ts": "2023-11-12T00:00:00Z", "cost": -5}',
+            '{"ts": "2023-11-12T00:00:00Z", "cost": 10000000000000000000000000000001}',
+            "",
+        )
+
+        # 10**31 + 1 exhausts the cap; 1e400 and invalid lines are skipped.
+        self.assertEqual(quota.read_credit_pool(self.home).left_usd, 0)
+        self.assertEqual(self.credit_provider()["state"], "spent")
+
+    def test_huge_finite_cap_formats_and_serializes_without_error(self) -> None:
+        for cap in (10**30, 1e300):
+            with self.subTest(cap=cap):
+                self.write_config(self.normal_config(cap_usd=cap))
+                self.write_ledger({"ts": "2023-11-12T00:00:00Z", "cost": 1})
+
+                line = self.credit_line(self.run_plan())
+                self.assertIn("[on_pace]", line)
+                provider = self.credit_provider()
+                self.assertEqual(provider["state"], "on_pace")
+                self.assertEqual(provider["cap_usd"], float(cap))
+
+    def test_huge_or_non_finite_cap_omits_the_row(self) -> None:
+        for label, cap in (
+            ("decimal too large", "1e99999999999999999"),
+            ("underflows float", "1e-400"),
+            ("infinity", "Infinity"),
+            ("nan", "NaN"),
+        ):
+            with self.subTest(label=label):
+                self.write_config(
+                    f'{{"cap_usd": {cap}, "cycle_start": "2023-11-01", '
+                    f'"refill": "2023-11-28"}}'
+                )
+                self.assertIsNone(quota.read_credit_pool(self.home))
+                self.assert_row_omitted()
 
     def test_refill_date_already_passed_is_unknown(self) -> None:
         self.write_config(
