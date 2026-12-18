@@ -92,11 +92,13 @@ import threading
 import time
 import tomllib
 from collections import deque
-from collections.abc import Callable, Iterable, Iterator
+from collections.abc import Callable, Iterable, Iterator, Sequence
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import AbstractContextManager, contextmanager
 from dataclasses import asdict, dataclass, replace
 from datetime import UTC, datetime, tzinfo
 from decimal import Decimal, localcontext
+from functools import partial
 from importlib import import_module
 from pathlib import Path
 from typing import BinaryIO, NoReturn, TypeVar
@@ -2173,6 +2175,20 @@ def state_dir_from_env() -> Path | None:
     return None
 
 
+_RefreshResult = TypeVar("_RefreshResult")
+
+
+def _run_provider_refreshes(
+    tasks: Sequence[Callable[[], _RefreshResult]],
+) -> list[_RefreshResult]:
+    """Run independent provider refreshes concurrently while preserving order."""
+    if len(tasks) <= 1:
+        return [task() for task in tasks]
+    with ThreadPoolExecutor(max_workers=len(tasks)) as executor:
+        futures = [executor.submit(task) for task in tasks]
+        return [future.result() for future in futures]
+
+
 def refresh(
     force: bool = False,
     state_dir: Path | None = None,
@@ -2201,50 +2217,110 @@ def refresh(
             print(line, file=sys.stdout if emit else sys.stderr, flush=True)
             return RefreshOutcome(None, None, False, False, ("no state dir",))
 
-    codex, codex_stale, codex_error = _refresh_codex(
-        force, state_dir / CODEX_CACHE_FILENAME, now, codex_bin
-    )
-    claude, claude_stale, claude_error = _refresh_claude(
-        force, state_dir / CLAUDE_CACHE_FILENAME, now, claude_command
-    )
-    grok: GrokUsage | None = None
-    grok_stale = False
-    grok_error: str | None = None
+    tasks: list[tuple[str, Callable[[], tuple[object, bool, str | None]]]] = [
+        (
+            "codex",
+            partial(
+                _refresh_codex,
+                force,
+                state_dir / CODEX_CACHE_FILENAME,
+                now,
+                codex_bin,
+            ),
+        ),
+        (
+            "claude",
+            partial(
+                _refresh_claude,
+                force,
+                state_dir / CLAUDE_CACHE_FILENAME,
+                now,
+                claude_command,
+            ),
+        ),
+    ]
     if include_grok:
-        grok, grok_stale, grok_error = _refresh_grok(
-            force, state_dir / GROK_CACHE_FILENAME, now, grok_command
+        tasks.append(
+            (
+                "grok",
+                partial(
+                    _refresh_grok,
+                    force,
+                    state_dir / GROK_CACHE_FILENAME,
+                    now,
+                    grok_command,
+                ),
+            )
         )
-    glm: GlmUsage | None = None
-    glm_stale = False
-    glm_error: str | None = None
     if include_glm:
-        glm, glm_stale, glm_error = _refresh_glm(
-            force, state_dir / GLM_CACHE_FILENAME, now, glm_command
+        tasks.append(
+            (
+                "glm",
+                partial(
+                    _refresh_glm,
+                    force,
+                    state_dir / GLM_CACHE_FILENAME,
+                    now,
+                    glm_command,
+                ),
+            )
         )
-    antigravity: AntigravityUsage | None = None
-    antigravity_stale = False
-    antigravity_error: str | None = None
     if include_antigravity:
-        antigravity, antigravity_stale, antigravity_error = _refresh_antigravity(
-            force,
-            state_dir / ANTIGRAVITY_CACHE_FILENAME,
-            now,
-            antigravity_command,
+        tasks.append(
+            (
+                "antigravity",
+                partial(
+                    _refresh_antigravity,
+                    force,
+                    state_dir / ANTIGRAVITY_CACHE_FILENAME,
+                    now,
+                    antigravity_command,
+                ),
+            )
         )
-    kimi: KimiUsage | None = None
-    kimi_stale = False
-    kimi_error: str | None = None
     if include_kimi:
-        kimi, kimi_stale, kimi_error = _refresh_kimi(
-            force, state_dir / KIMI_CACHE_FILENAME, now, kimi_command
+        tasks.append(
+            (
+                "kimi",
+                partial(
+                    _refresh_kimi,
+                    force,
+                    state_dir / KIMI_CACHE_FILENAME,
+                    now,
+                    kimi_command,
+                ),
+            )
         )
-    cursor: CursorUsage | None = None
-    cursor_stale = False
-    cursor_error: str | None = None
     if include_cursor:
-        cursor, cursor_stale, cursor_error = _refresh_cursor(
-            force, state_dir / CURSOR_CACHE_FILENAME, now, cursor_command
+        tasks.append(
+            (
+                "cursor",
+                partial(
+                    _refresh_cursor,
+                    force,
+                    state_dir / CURSOR_CACHE_FILENAME,
+                    now,
+                    cursor_command,
+                ),
+            )
         )
+
+    outcomes = dict(
+        zip(
+            (name for name, _ in tasks),
+            _run_provider_refreshes([task for _, task in tasks]),
+            strict=True,
+        )
+    )
+    codex, codex_stale, codex_error = outcomes["codex"]
+    claude, claude_stale, claude_error = outcomes["claude"]
+    grok, grok_stale, grok_error = outcomes.get("grok", (None, False, None))
+    glm, glm_stale, glm_error = outcomes.get("glm", (None, False, None))
+    antigravity, antigravity_stale, antigravity_error = outcomes.get(
+        "antigravity", (None, False, None)
+    )
+    kimi, kimi_stale, kimi_error = outcomes.get("kimi", (None, False, None))
+    cursor, cursor_stale, cursor_error = outcomes.get("cursor", (None, False, None))
     line = format_quota(
         codex,
         claude,
@@ -2923,7 +2999,7 @@ def collect_usage(
             None,
         ),
     )
-    rows = []
+    selected = []
     for name, label, configured, refresh_fn, cache_name, window_of, command in specs:
         include_row = providers is None or name in providers
         include_third_party = name == "antigravity" and (
@@ -2931,12 +3007,59 @@ def collect_usage(
         )
         if not (include_row or include_third_party) or not configured():
             continue
-        try:
-            usage, stale, error = refresh_fn(
-                force, state_dir / cache_name, now, command
+        selected.append(
+            (
+                name,
+                label,
+                include_row,
+                include_third_party,
+                refresh_fn,
+                cache_name,
+                window_of,
+                command,
             )
+        )
+
+    def _run_one(
+        refresh_fn: Callable[..., tuple[object, bool, str | None]],
+        cache_path: Path,
+        command: str | None,
+    ) -> tuple[object, bool, str | None]:
+        try:
+            return refresh_fn(force, cache_path, now, command)
         except Exception as exc:  # noqa: BLE001 - one reader's bug must not hide the others
-            usage, stale, error = None, False, type(exc).__name__
+            return None, False, type(exc).__name__
+
+    results = _run_provider_refreshes(
+        [
+            partial(_run_one, refresh_fn, state_dir / cache_name, command)
+            for (
+                _name,
+                _label,
+                _include_row,
+                _include_third_party,
+                refresh_fn,
+                cache_name,
+                _window_of,
+                command,
+            ) in selected
+        ]
+    )
+
+    rows = []
+    for (
+        (
+            name,
+            label,
+            include_row,
+            include_third_party,
+            _refresh_fn,
+            _cache_name,
+            window_of,
+            _command,
+        ),
+        (usage, stale, error),
+    ) in zip(selected, results, strict=True):
         if include_row:
             rows.append(
                 UsageRow(

@@ -3,6 +3,7 @@ import multiprocessing
 import stat
 import sys
 import tempfile
+import threading
 import tomllib
 import unittest
 from dataclasses import replace
@@ -2013,6 +2014,67 @@ class PublishResilienceTests(unittest.TestCase):
             )
 
         self.assertEqual(outcome.codex, cached)
+
+    @mock.patch("herdr_model_lanes.publish_to_focused_workspace")
+    @mock.patch("herdr_model_lanes.query_grok")
+    @mock.patch("herdr_model_lanes.query_claude")
+    @mock.patch("herdr_model_lanes.query_codex")
+    def test_refresh_queries_included_providers_concurrently_and_preserves_error_order(
+        self,
+        query_codex: mock.Mock,
+        query_claude: mock.Mock,
+        query_grok: mock.Mock,
+        publish: mock.Mock,
+    ) -> None:
+        barrier = threading.Barrier(3, timeout=2.0)
+        grok_failed = threading.Event()
+        cached_codex = quota.CodexUsage(window(93, 7, 10_000), NOW - 1_000, "pro")
+        cached_grok = quota.GrokUsage(window(60, 40, 15_000), NOW - 2_000)
+        refreshed_claude = quota.ClaudeUsage(
+            weekly=window(9, 91, 20_000),
+            session=None,
+            sonnet=None,
+            fetched_at=NOW,
+        )
+
+        def fail_codex(*, now, codex_bin):
+            barrier.wait()
+            self.assertTrue(grok_failed.wait(timeout=2.0))
+            raise quota.QuotaError("Codex offline")
+
+        def succeed_claude(*, now, claude_command):
+            barrier.wait()
+            return refreshed_claude
+
+        def fail_grok(*, now, grok_command):
+            barrier.wait()
+            grok_failed.set()
+            raise quota.QuotaError("Grok offline")
+
+        query_codex.side_effect = fail_codex
+        query_claude.side_effect = succeed_claude
+        query_grok.side_effect = fail_grok
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            quota.save_codex_cache(root / quota.CODEX_CACHE_FILENAME, cached_codex)
+            quota.save_grok_cache(root / quota.GROK_CACHE_FILENAME, cached_grok)
+            outcome = quota.refresh(
+                force=True,
+                state_dir=root,
+                now=NOW,
+                include_grok=True,
+                emit=False,
+            )
+
+        self.assertEqual(outcome.codex, cached_codex)
+        self.assertTrue(outcome.codex_stale)
+        self.assertEqual(outcome.claude, refreshed_claude)
+        self.assertFalse(outcome.claude_stale)
+        self.assertEqual(outcome.grok, cached_grok)
+        self.assertTrue(outcome.grok_stale)
+        self.assertEqual(outcome.errors, ("Codex offline", "Grok offline"))
+        publish.assert_called_once()
 
 
 class ManifestTests(unittest.TestCase):

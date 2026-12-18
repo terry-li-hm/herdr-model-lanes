@@ -6,6 +6,7 @@ import shutil
 import signal
 import socket
 import tempfile
+import threading
 import unittest
 from datetime import UTC, datetime
 from itertools import permutations
@@ -972,6 +973,139 @@ class ScopedUsageTests(HermeticUsageTests):
         self.assertEqual(set(payload["providers"]), {*self.calls, "antigravity_claude"})
         self.assertNotIn("gemini_app", payload)
         self.assertEqual(self.calls, {name: [False] for name in self.calls})
+
+    def test_collect_usage_refreshes_providers_concurrently_and_preserves_order(
+        self,
+    ) -> None:
+        barrier = threading.Barrier(7, timeout=2.0)
+        cursor_done = threading.Event()
+        usages = {
+            "codex": CODEX_OK,
+            "claude": CLAUDE_OK,
+            "glm": GLM_OK,
+            "antigravity": ANTIGRAVITY_CLAUDE,
+            "kimi": KIMI_OK,
+            "cursor": CURSOR_OK,
+        }
+
+        def make_reader(provider_name: str):
+            def _reader(force, cache_path, now, command):
+                self.calls[provider_name].append(force)
+                barrier.wait()
+                if provider_name == "grok":
+                    raise RuntimeError("boom")
+                if provider_name == "codex":
+                    self.assertTrue(cursor_done.wait(timeout=2.0))
+                if provider_name == "cursor":
+                    cursor_done.set()
+                return usages[provider_name], False, None
+
+            return _reader
+
+        for name in ("codex", "claude", "grok", "glm", "antigravity", "kimi", "cursor"):
+            patcher = mock.patch.object(quota, f"_refresh_{name}", make_reader(name))
+            patcher.start()
+            self.addCleanup(patcher.stop)
+
+        rows = quota.collect_usage(True, Path(self.tmp.name), NOW)
+
+        self.assertEqual(
+            [row.name for row in rows],
+            [
+                "codex",
+                "claude",
+                "grok",
+                "glm",
+                "antigravity",
+                "antigravity_claude",
+                "kimi",
+                "cursor",
+            ],
+        )
+        by_name = {row.name: row for row in rows}
+        self.assertIsNone(by_name["grok"].window)
+        self.assertFalse(by_name["grok"].stale)
+        self.assertEqual(by_name["grok"].error, "RuntimeError")
+        self.assertEqual(by_name["codex"].window, CODEX_OK.weekly)
+        self.assertEqual(
+            by_name["antigravity_claude"].window, ANTIGRAVITY_CLAUDE.third_party
+        )
+        self.assertEqual(by_name["cursor"].window, CURSOR_OK.monthly)
+
+
+class ConcurrentUsageRefreshTests(unittest.TestCase):
+    """Exercise real per-provider locks, caches, and backoff under concurrent reads."""
+
+    def test_concurrent_real_caches_preserve_locks_and_backoff(self) -> None:
+        barrier = threading.Barrier(3, timeout=2.0)
+        cached_claude = quota.ClaudeUsage(
+            window(15, 85, 5 * 86_400), None, None, NOW - 2_000
+        )
+
+        def query_codex_concurrent(*, now, codex_bin):
+            barrier.wait()
+            return CODEX_OK
+
+        def query_claude_concurrent(*, now, claude_command):
+            barrier.wait()
+            raise quota.QuotaError("Claude offline")
+
+        def query_glm_concurrent(*, now, glm_command):
+            barrier.wait()
+            return GLM_OK
+
+        with tempfile.TemporaryDirectory() as directory:
+            state_dir = Path(directory)
+            quota.save_claude_cache(
+                state_dir / quota.CLAUDE_CACHE_FILENAME, cached_claude
+            )
+            with (
+                mock.patch.object(quota.glm_usage, "key_available", return_value=True),
+                mock.patch.object(
+                    quota, "query_codex", side_effect=query_codex_concurrent
+                ) as codex_mock,
+                mock.patch.object(
+                    quota, "query_claude", side_effect=query_claude_concurrent
+                ) as claude_mock,
+                mock.patch.object(
+                    quota, "query_glm", side_effect=query_glm_concurrent
+                ) as glm_mock,
+            ):
+                rows = quota.collect_usage(
+                    True, state_dir, NOW, providers={"codex", "claude", "glm"}
+                )
+                self.assertEqual([row.name for row in rows], ["codex", "claude", "glm"])
+                self.assertEqual(rows[0].window, CODEX_OK.weekly)
+                self.assertFalse(rows[0].stale)
+                self.assertIsNone(rows[0].error)
+                self.assertEqual(rows[1].window, cached_claude.weekly)
+                self.assertTrue(rows[1].stale)
+                self.assertEqual(rows[1].error, "Claude offline")
+                self.assertEqual(rows[2].window, GLM_OK.five_hour)
+                self.assertFalse(rows[2].stale)
+                self.assertIsNone(rows[2].error)
+
+                codex_mock.reset_mock()
+                claude_mock.reset_mock()
+                glm_mock.reset_mock()
+                follow_up = quota.collect_usage(
+                    False,
+                    state_dir,
+                    NOW + 60,
+                    providers={"codex", "claude", "glm"},
+                )
+
+        codex_mock.assert_not_called()
+        claude_mock.assert_not_called()
+        glm_mock.assert_not_called()
+        self.assertEqual([row.name for row in follow_up], ["codex", "claude", "glm"])
+        self.assertEqual(follow_up[0].window, CODEX_OK.weekly)
+        self.assertFalse(follow_up[0].stale)
+        self.assertEqual(follow_up[1].window, cached_claude.weekly)
+        self.assertTrue(follow_up[1].stale)
+        self.assertIsNone(follow_up[1].error)
+        self.assertEqual(follow_up[2].window, GLM_OK.five_hour)
+        self.assertFalse(follow_up[2].stale)
 
 
 MAIN_PROFILE = ".demo-north"
