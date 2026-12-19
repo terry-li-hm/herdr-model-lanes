@@ -309,7 +309,7 @@ class CockpitTests(unittest.TestCase):
         ):
             for key in ("gemini_weekly", "gemini"):
                 with self.subTest(key=key, capture=capture, reset=reset):
-                    window = ag_window(5, reset)
+                    window = ag_window(0, reset)
                     del window["window_seconds"]
                     payload = {
                         "fetched_at": capture,
@@ -1022,21 +1022,27 @@ class CockpitImportTests(unittest.TestCase):
             quota.ANTIGRAVITY_WEEKLY_RESERVE_FLOOR,
         )
         self.assertEqual(
-            cockpit.ANTIGRAVITY_WEEKLY_SAFETY_FLOOR,
-            quota.ANTIGRAVITY_WEEKLY_SAFETY_FLOOR,
+            cockpit.SURPLUS_RESET_WINDOW_SECS,
+            quota.SURPLUS_RESET_WINDOW_SECS,
         )
         for resets_at in (
             None,
-            NOW + 4 * 86_400,
+            NOW - 60,
+            NOW,
+            NOW + 66 * 3_600,
+            NOW + 48 * 3_600,
             NOW + 24 * 3_600,
-            NOW + 20 * 3_600,
+            NOW + int(19.7 * 3_600),
             NOW + 6 * 3_600,
+            NOW + 3 * 3_600,
+            NOW + 3_600,
         ):
-            with self.subTest(resets_at=resets_at):
-                self.assertEqual(
-                    cockpit.antigravity_weekly_reserve_floor(resets_at, NOW),
-                    quota.antigravity_weekly_reserve_floor(resets_at, NOW),
-                )
+            for base_floor in (20, 25):
+                with self.subTest(base_floor=base_floor, resets_at=resets_at):
+                    self.assertEqual(
+                        cockpit.effective_weekly_floor(base_floor, resets_at, NOW),
+                        quota.effective_weekly_floor(base_floor, resets_at, NOW),
+                    )
 
     def test_tapered_weekly_floor_near_reset(self):
         with tempfile.TemporaryDirectory() as tmp:
@@ -1053,10 +1059,19 @@ class CockpitImportTests(unittest.TestCase):
                 },
             )
             for label, hours_left, weekly_left, expected_lane in (
-                ("12% with 20h left stays on Neon", 20, 12, "neon"),
-                ("11% with 20h left spills", 20, 11, "opus"),
-                ("6% with 6h left stays on Neon", 6, 6, "neon"),
-                ("5% with 6h left spills", 6, 5, "opus"),
+                ("20% with 66h left spills", 66, 20, "opus"),
+                ("21% with 66h left stays on Neon", 66, 21, "neon"),
+                ("20% with 48h left spills", 48, 20, "opus"),
+                ("11% with 24h left stays on Neon", 24, 11, "neon"),
+                ("10% with 24h left spills", 24, 10, "opus"),
+                ("12% with 19.7h left stays on Neon", 19.7, 12, "neon"),
+                ("8% with 19.7h left spills", 19.7, 8, "opus"),
+                ("3% with 6h left stays on Neon", 6, 3, "neon"),
+                ("2% with 6h left spills", 6, 2, "opus"),
+                ("2% with 3h left stays on Neon", 3, 2, "neon"),
+                ("1% with 3h left spills", 3, 1, "opus"),
+                ("1% with 1h left stays on Neon", 1, 1, "neon"),
+                ("0% with 1h left spills", 1, 0, "opus"),
             ):
                 with self.subTest(label=label):
                     write_json(
@@ -1066,7 +1081,7 @@ class CockpitImportTests(unittest.TestCase):
                             "gemini_weekly": {
                                 "used_percent": 100 - weekly_left,
                                 "remaining_percent": weekly_left,
-                                "resets_at": NOW + hours_left * 3_600,
+                                "resets_at": NOW + int(hours_left * 3_600),
                                 "window_seconds": cockpit.ROUTE_WINDOW_SECONDS,
                             },
                             "gemini_session": {

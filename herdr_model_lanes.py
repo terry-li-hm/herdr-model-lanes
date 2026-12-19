@@ -171,30 +171,51 @@ SURPLUS_HEALTH = 2.0
 SURPLUS_RESET_WINDOW_SECS = 48 * 3_600
 PLANNING_HEALTH_FLOOR = 0.95
 ANTIGRAVITY_WEEKLY_RESERVE_FLOOR = 20
-ANTIGRAVITY_WEEKLY_SAFETY_FLOOR = 5
 
 
-def antigravity_weekly_reserve_floor(
-    resets_at: int | None,
-    now: int,
-    window_seconds: int = ROUTE_WINDOW_SECONDS,
+def effective_weekly_floor(
+    base_floor: float,
+    resets_at: float | None,
+    now: float,
+    taper_window_seconds: float = SURPLUS_RESET_WINDOW_SECS,
 ) -> float:
-    """Return Antigravity Gemini's inclusive weekly reserve floor percentage.
+    """Return the effective weekly reserve floor percentage.
 
-    Holds at 20% through most of the week and tapers linearly with the 0.95
-    planning health pace inside the final ~35 hours down to a 5% safety floor
-    before a confirmed reset.
+    Holds at ``base_floor`` outside the final ``taper_window_seconds`` (48 hours)
+    before reset and decays linearly toward zero inside that window. Fails closed
+    to ``base_floor`` when ``resets_at`` is missing, malformed, or not in the
+    future.
     """
-    if resets_at is None or window_seconds <= 0:
-        return float(ANTIGRAVITY_WEEKLY_RESERVE_FLOOR)
-    seconds_left = resets_at - now
-    if seconds_left <= 0:
-        return float(ANTIGRAVITY_WEEKLY_RESERVE_FLOOR)
-    pace_floor = (seconds_left / window_seconds) * 100.0 * PLANNING_HEALTH_FLOOR
-    return min(
-        float(ANTIGRAVITY_WEEKLY_RESERVE_FLOOR),
-        max(float(ANTIGRAVITY_WEEKLY_SAFETY_FLOOR), pace_floor),
-    )
+    if isinstance(base_floor, bool) or not isinstance(base_floor, (int, float)):
+        raise TypeError("base_floor must be numeric")
+    base = float(base_floor)
+    if not math.isfinite(base) or base <= 0:
+        return 0.0
+    if (
+        resets_at is None
+        or isinstance(resets_at, bool)
+        or not isinstance(resets_at, (int, float))
+        or isinstance(now, bool)
+        or not isinstance(now, (int, float))
+        or isinstance(taper_window_seconds, bool)
+        or not isinstance(taper_window_seconds, (int, float))
+    ):
+        return base
+    reset_ts = float(resets_at)
+    now_ts = float(now)
+    window_secs = float(taper_window_seconds)
+    if (
+        not math.isfinite(reset_ts)
+        or not math.isfinite(now_ts)
+        or not math.isfinite(window_secs)
+        or reset_ts <= 0
+        or window_secs <= 0
+    ):
+        return base
+    seconds_left = reset_ts - now_ts
+    if seconds_left <= 0 or seconds_left >= window_secs:
+        return base
+    return base * (seconds_left / window_secs)
 CREDIT_ROW_NAME = "claude_credit"
 CREDIT_ROW_LABEL = "Claude API credit (Cr)"
 CREDIT_SURPLUS_MIN_LEFT_PERCENT = 10
@@ -3793,11 +3814,23 @@ def usage_plan_state(row: UsageRow, now: int) -> str:
     ):
         return "surplus"
     if row.name == "antigravity" and window.window_seconds > SURPLUS_RESET_WINDOW_SECS:
-        floor = antigravity_weekly_reserve_floor(
-            window.resets_at, now, window.window_seconds
+        floor = effective_weekly_floor(
+            ANTIGRAVITY_WEEKLY_RESERVE_FLOOR, window.resets_at, now
         )
-        return "conserve" if remaining <= floor else "on_pace"
-    if remaining < 20 or health is None or health < PLANNING_HEALTH_FLOOR:
+        return "conserve" if remaining <= 0 or remaining <= floor else "on_pace"
+    weekly_floor = (
+        effective_weekly_floor(
+            ANTIGRAVITY_WEEKLY_RESERVE_FLOOR, window.resets_at, now
+        )
+        if window.window_seconds > SURPLUS_RESET_WINDOW_SECS
+        else float(ANTIGRAVITY_WEEKLY_RESERVE_FLOOR)
+    )
+    if (
+        remaining <= 0
+        or remaining < weekly_floor
+        or health is None
+        or health < PLANNING_HEALTH_FLOOR
+    ):
         return "conserve"
     return "on_pace"
 

@@ -598,7 +598,7 @@ class UsageCommandTests(HermeticUsageTests):
                 window(90, 10, two_days + 1, 25 * two_days),
                 "conserve",
             ),
-            ("below surplus health", window(90, 10, 12 * 3_600), "conserve"),
+            ("below surplus health", window(90, 10, 12 * 3_600), "on_pace"),
             (
                 "reset at 48 hours with health exactly 2",
                 window(90, 10, two_days, 20 * two_days),
@@ -623,18 +623,121 @@ class UsageCommandTests(HermeticUsageTests):
         self.assertLess(quota._lane_health(row.window, NOW), 0.95)
         self.assertEqual(quota.usage_plan_state(row, NOW), "conserve")
 
+    def test_effective_weekly_floor_boundaries_and_fail_closed(self) -> None:
+        cases_20 = (
+            ("66h holds full base floor", 66, 20.0),
+            ("48h holds full base floor", 48, 20.0),
+            ("36h tapers linearly", 36, 15.0),
+            ("24h tapers to half", 24, 10.0),
+            ("20h tapers linearly", 20, 20.0 * (20 / 48)),
+            ("19.7h live Ultra case", 19.7, 20.0 * (19.7 / 48)),
+            ("12h tapers to quarter", 12, 5.0),
+            ("6h tapers linearly", 6, 2.5),
+            ("3h tapers linearly", 3, 1.25),
+            ("1h stays strictly positive", 1, 20.0 / 48),
+        )
+        for label, hours, expected in cases_20:
+            with self.subTest(base=20, label=label):
+                actual = quota.effective_weekly_floor(
+                    20, NOW + int(hours * 3_600), NOW
+                )
+                self.assertAlmostEqual(actual, expected, places=6)
+                self.assertGreater(actual, 0.0)
+
+        cases_25 = (
+            ("66h holds full 25% floor", 66, 25.0),
+            ("48h holds full 25% floor", 48, 25.0),
+            ("24h tapers to 12.5%", 24, 12.5),
+            ("19.7h tapers linearly", 19.7, 25.0 * (19.7 / 48)),
+            ("6h tapers to 3.125%", 6, 3.125),
+            ("3h tapers to 1.5625%", 3, 1.5625),
+            ("1h stays strictly positive", 1, 25.0 / 48),
+        )
+        for label, hours, expected in cases_25:
+            with self.subTest(base=25, label=label):
+                actual = quota.effective_weekly_floor(
+                    25, NOW + int(hours * 3_600), NOW
+                )
+                self.assertAlmostEqual(actual, expected, places=6)
+                self.assertGreater(actual, 0.0)
+
+        for label, bad_reset in (
+            ("missing", None),
+            ("zero", 0),
+            ("negative", -10),
+            ("at now", NOW),
+            ("past", NOW - 3_600),
+            ("bool", True),
+            ("string", "2026-12-20T07:15:00Z"),
+            ("nan", float("nan")),
+            ("inf", float("inf")),
+        ):
+            with self.subTest(fail_closed=label):
+                self.assertEqual(
+                    quota.effective_weekly_floor(20, bad_reset, NOW), 20.0
+                )
+                self.assertEqual(
+                    quota.effective_weekly_floor(25, bad_reset, NOW), 25.0
+                )
+
+    def test_surplus_always_clears_effective_weekly_floor(self) -> None:
+        for hours in (48, 36, 24, 19.7, 12, 6, 3, 2.5, 1):
+            seconds_left = int(hours * 3_600)
+            # Surplus requires remaining_frac >= 2.0 * (seconds_left / 604800).
+            surplus_pct = 2.0 * (seconds_left / quota.ROUTE_WINDOW_SECONDS) * 100.0
+            with self.subTest(hours=hours):
+                for base in (20, 25):
+                    floor = quota.effective_weekly_floor(
+                        base, NOW + seconds_left, NOW
+                    )
+                    self.assertGreater(surplus_pct, floor)
+
+    def test_plan_state_codex_banked_reset_tapers_weekly_floor(self) -> None:
+        weekly = window(88, 12, 5 * 86_400)
+        banked_20h = quota.CodexResetCredit(NOW + 20 * 3_600)
+        row = quota.UsageRow("codex", "Cx", weekly, False, None, (banked_20h,))
+        self.assertEqual(quota.usage_plan_state(row, NOW), "on_pace")
+
+        # Without banked reset, 12% at 5 days out stays conserved.
+        no_credit_row = quota.UsageRow("codex", "Cx", weekly, False, None)
+        self.assertEqual(quota.usage_plan_state(no_credit_row, NOW), "conserve")
+
+        # Zero remaining never clears even with an imminent banked reset.
+        zero_row = quota.UsageRow(
+            "codex",
+            "Cx",
+            window(100, 0, 5 * 86_400),
+            False,
+            None,
+            (quota.CodexResetCredit(NOW + 3_600),),
+        )
+        self.assertEqual(quota.usage_plan_state(zero_row, NOW), "conserve")
+
     def test_plan_state_antigravity_weekly_reserve_floor(self) -> None:
         cases = (
             ("21% behind linear pace mid-week", window(79, 21, 4 * 86_400), "on_pace"),
-            ("20% at reserve floor mid-week", window(80, 20, 4 * 86_400), "conserve"),
+            ("20% at reserve floor at 66h", window(80, 20, 66 * 3_600), "conserve"),
+            ("20% at reserve floor at 48h", window(80, 20, 48 * 3_600), "conserve"),
             ("19% below reserve floor mid-week", window(81, 19, 4 * 86_400), "conserve"),
-            ("24% ahead of pace at 24h", window(76, 24, 24 * 3_600), "on_pace"),
-            ("14% above tapered floor at 24h", window(86, 14, 24 * 3_600), "on_pace"),
-            ("13% below tapered floor at 24h", window(87, 13, 24 * 3_600), "conserve"),
-            ("12% above tapered floor at 20h", window(88, 12, 20 * 3_600), "on_pace"),
-            ("11% below tapered floor at 20h", window(89, 11, 20 * 3_600), "conserve"),
-            ("6% above 5% safety floor at 6h", window(94, 6, 6 * 3_600), "on_pace"),
-            ("5% at 5% safety floor at 6h", window(95, 5, 6 * 3_600), "conserve"),
+            ("11% above tapered floor at 24h", window(89, 11, 24 * 3_600), "on_pace"),
+            ("10% at tapered floor at 24h", window(90, 10, 24 * 3_600), "conserve"),
+            (
+                "12% above tapered floor at 19.7h",
+                window(88, 12, int(19.7 * 3_600)),
+                "on_pace",
+            ),
+            (
+                "8% below tapered floor at 19.7h",
+                window(92, 8, int(19.7 * 3_600)),
+                "conserve",
+            ),
+            ("3% above tapered floor at 6h", window(97, 3, 6 * 3_600), "on_pace"),
+            ("2% below tapered floor at 6h", window(98, 2, 6 * 3_600), "conserve"),
+            ("2% above tapered floor at 3h", window(98, 2, 3 * 3_600), "on_pace"),
+            ("1% below tapered floor at 3h", window(99, 1, 3 * 3_600), "conserve"),
+            ("1% above tapered floor at 1h", window(99, 1, 3_600), "on_pace"),
+            ("0% always conserved at 1h", window(100, 0, 3_600), "conserve"),
+            ("3% surplus at 2.5h wins", window(97, 3, int(2.5 * 3_600)), "surplus"),
             ("20% surplus takes precedence", window(80, 20, 12 * 3_600), "surplus"),
             ("6% surplus near reset wins", window(94, 6, 4 * 3_600), "surplus"),
         )

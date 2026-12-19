@@ -15,27 +15,53 @@ from pathlib import Path
 ANTIGRAVITY_CACHE_FILENAME = "antigravity-quota.json"
 ANTIGRAVITY_PRO_CACHE_FILENAME = "antigravity-pro-quota.json"
 ANTIGRAVITY_WEEKLY_RESERVE_FLOOR = 20
-ANTIGRAVITY_WEEKLY_SAFETY_FLOOR = 5
-PLANNING_HEALTH_FLOOR = 0.95
+SURPLUS_RESET_WINDOW_SECS = 48 * 3_600
 ROUTE_WINDOW_SECONDS = 604_800
 
 
-def antigravity_weekly_reserve_floor(
-    resets_at: int | None,
-    now: int,
-    window_seconds: int = ROUTE_WINDOW_SECONDS,
+def effective_weekly_floor(
+    base_floor: float,
+    resets_at: float | None,
+    now: float,
+    taper_window_seconds: float = SURPLUS_RESET_WINDOW_SECS,
 ) -> float:
-    """Return Antigravity Gemini's inclusive weekly reserve floor percentage."""
-    if resets_at is None or window_seconds <= 0:
-        return float(ANTIGRAVITY_WEEKLY_RESERVE_FLOOR)
-    seconds_left = resets_at - now
-    if seconds_left <= 0:
-        return float(ANTIGRAVITY_WEEKLY_RESERVE_FLOOR)
-    pace_floor = (seconds_left / window_seconds) * 100.0 * PLANNING_HEALTH_FLOOR
-    return min(
-        float(ANTIGRAVITY_WEEKLY_RESERVE_FLOOR),
-        max(float(ANTIGRAVITY_WEEKLY_SAFETY_FLOOR), pace_floor),
-    )
+    """Return the effective weekly reserve floor percentage.
+
+    Holds at ``base_floor`` outside the final ``taper_window_seconds`` (48 hours)
+    before reset and decays linearly toward zero inside that window. Fails closed
+    to ``base_floor`` when ``resets_at`` is missing, malformed, or not in the
+    future.
+    """
+    if isinstance(base_floor, bool) or not isinstance(base_floor, (int, float)):
+        raise TypeError("base_floor must be numeric")
+    base = float(base_floor)
+    if not math.isfinite(base) or base <= 0:
+        return 0.0
+    if (
+        resets_at is None
+        or isinstance(resets_at, bool)
+        or not isinstance(resets_at, (int, float))
+        or isinstance(now, bool)
+        or not isinstance(now, (int, float))
+        or isinstance(taper_window_seconds, bool)
+        or not isinstance(taper_window_seconds, (int, float))
+    ):
+        return base
+    reset_ts = float(resets_at)
+    now_ts = float(now)
+    window_secs = float(taper_window_seconds)
+    if (
+        not math.isfinite(reset_ts)
+        or not math.isfinite(now_ts)
+        or not math.isfinite(window_secs)
+        or reset_ts <= 0
+        or window_secs <= 0
+    ):
+        return base
+    seconds_left = reset_ts - now_ts
+    if seconds_left <= 0 or seconds_left >= window_secs:
+        return base
+    return base * (seconds_left / window_secs)
 SESSION_WINDOW_SECONDS = 18_000
 WINDOW_SPAN_SLACK_SECONDS = 3_600
 CLAUDE_MAIN_PROFILE_DIRNAME = ".claude-account6"
@@ -311,9 +337,10 @@ def _read_cockpit_antigravity(state_dir: Path | None, now: int) -> _CockpitAntig
         else:
             # Live exhaustion remains actionable without a fresh cache update.
             weekly_exhausted = (
-                weekly.remaining_percent
-                <= antigravity_weekly_reserve_floor(
-                    weekly.resets_at, now, weekly.window_seconds
+                weekly.remaining_percent <= 0
+                or weekly.remaining_percent
+                <= effective_weekly_floor(
+                    ANTIGRAVITY_WEEKLY_RESERVE_FLOOR, weekly.resets_at, now
                 )
             )
             session_exhausted = (
@@ -364,11 +391,11 @@ def _has_cockpit_pro_headroom(state_dir: Path, now: int) -> bool:
         ):
             return False
         reserve = (
-            antigravity_weekly_reserve_floor(reset, now, seconds)
+            effective_weekly_floor(ANTIGRAVITY_WEEKLY_RESERVE_FLOOR, reset, now)
             if use_tapered_floor
             else 0
         )
-        if window.remaining_percent <= reserve:
+        if window.remaining_percent <= 0 or window.remaining_percent <= reserve:
             return False
     return True
 
@@ -456,9 +483,14 @@ def decide_cockpit_launch(
     else:
         weekly_exhausted = (
             antigravity.weekly_remaining is not None
-            and antigravity.weekly_remaining
-            <= antigravity_weekly_reserve_floor(
-                antigravity.weekly_resets_at, now, ROUTE_WINDOW_SECONDS
+            and (
+                antigravity.weekly_remaining <= 0
+                or antigravity.weekly_remaining
+                <= effective_weekly_floor(
+                    ANTIGRAVITY_WEEKLY_RESERVE_FLOOR,
+                    antigravity.weekly_resets_at,
+                    now,
+                )
             )
         )
         session_exhausted = (
