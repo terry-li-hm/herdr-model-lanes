@@ -271,12 +271,12 @@ ln -s "$PWD/bin/ag" ~/.local/bin/ag
 `ag cockpit` plans a fresh launch from local quota caches and can be bound
 to Command-T in Herdr. It keeps Antigravity Ultra first. At or below Ultra's
 effective weekly reserve (20% outside the final 48 hours before reset, tapering
-linearly toward 0% across the final 48 hours while rejecting 0% remaining and
-failing closed to 20% when reset time is missing or stale), it chooses
-`agy --vivesca-profile=pro` before Opus only if `antigravity-pro-quota.json` is
-fresh and shows headroom above Pro's effective weekly reserve and positive
-five-hour headroom. If Pro is unsuitable, or only Ultra's five-hour
-window is exhausted, the existing Opus fallback applies. `--dry-run` and
+linearly down to a 3% minimum safety floor across the final 48 hours while
+rejecting 0% remaining and failing closed to 20% when reset time is missing or
+stale), it chooses `agy --vivesca-profile=pro` before Opus only if
+`antigravity-pro-quota.json` is fresh and shows headroom above Pro's effective
+weekly reserve and positive five-hour headroom. If Pro is unsuitable, or only
+Ultra's five-hour window is exhausted, the existing Opus fallback applies. `--dry-run` and
 `--json` show the plan without launching; there is no live quota refresh or
 change to running tabs.
 
@@ -300,19 +300,20 @@ Use `ag usage --json --providers codex claude antigravity antigravity_claude` to
 means the window is missing, stale or expired. A missing reset time also gives
 `unknown`, except that a fresh, fully unused window longer than 48 hours is
 `on_pace`. `surplus`
-means a window longer than 48 hours resets within the next 48 hours and has
-a positive remaining quota share at least twice its remaining time share.
+means a window longer than 48 hours resets within the next 48 hours, has
+remaining quota strictly above the 3% minimum safety floor (`remaining > 3`),
+and has a remaining quota share at least twice its remaining time share.
 Outside that surplus case, weekly windows use a time-decayed reserve floor that
-holds at 20% outside the final 48 hours before reset and tapers linearly toward
-0% inside the final 48 hours (rejecting 0% remaining and failing closed to 20%
-on missing or stale reset times). Antigravity Gemini weekly is `conserve` at or
-below that floor and `on_pace` above it regardless of pace. Other weekly
-windows, including Codex (with banked-reset expiry substitution) and the
-Antigravity Claude/GPT pool, are `conserve` below that effective weekly floor or
-when more than 5% behind pace; this tolerance absorbs rounded provider data.
-Short windows (48 hours or less), including the Gemini five-hour fallback, keep
-the flat 20% floor and 5% pace tolerance. Otherwise they are `on_pace`. The
-picker is unchanged.
+holds at 20% outside the final 48 hours before reset and tapers linearly down to
+a 3% minimum safety floor inside the final 48 hours (rejecting 0% remaining and
+failing closed to 20% on missing or stale reset times). Antigravity Gemini
+weekly is `conserve` at or below that floor and `on_pace` above it regardless
+of pace. Other weekly windows, including Codex (with banked-reset expiry
+substitution) and the Antigravity Claude/GPT pool, are `conserve` below that
+effective weekly floor or when more than 5% behind pace; this tolerance absorbs
+rounded provider data. Short windows (48 hours or less), including the Gemini
+five-hour fallback, keep the flat 20% floor and 5% pace tolerance. Otherwise
+they are `on_pace`. The picker is unchanged.
 
 When there is surplus, the summary recommends: “work down the ready,
 verifiable job list; do not create work for quota alone”. Capacity is not

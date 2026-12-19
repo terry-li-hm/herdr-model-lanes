@@ -171,6 +171,7 @@ SURPLUS_HEALTH = 2.0
 SURPLUS_RESET_WINDOW_SECS = 48 * 3_600
 PLANNING_HEALTH_FLOOR = 0.95
 ANTIGRAVITY_WEEKLY_RESERVE_FLOOR = 20
+WEEKLY_SAFETY_FLOOR = 3.0
 
 
 def effective_weekly_floor(
@@ -178,16 +179,19 @@ def effective_weekly_floor(
     resets_at: float | None,
     now: float,
     taper_window_seconds: float = SURPLUS_RESET_WINDOW_SECS,
+    min_floor: float = WEEKLY_SAFETY_FLOOR,
 ) -> float:
     """Return the effective weekly reserve floor percentage.
 
     Holds at ``base_floor`` outside the final ``taper_window_seconds`` (48 hours)
-    before reset and decays linearly toward zero inside that window. Fails closed
-    to ``base_floor`` when ``resets_at`` is missing, malformed, or not in the
-    future.
+    before reset and decays linearly down to a ``min_floor`` (3 percent) safety
+    cushion inside that window. Fails closed to ``base_floor`` when
+    ``resets_at`` is missing, malformed, or not in the future.
     """
     if isinstance(base_floor, bool) or not isinstance(base_floor, (int, float)):
         raise TypeError("base_floor must be numeric")
+    if isinstance(min_floor, bool) or not isinstance(min_floor, (int, float)):
+        raise TypeError("min_floor must be numeric")
     base = float(base_floor)
     if not math.isfinite(base) or base <= 0:
         return 0.0
@@ -215,7 +219,9 @@ def effective_weekly_floor(
     seconds_left = reset_ts - now_ts
     if seconds_left <= 0 or seconds_left >= window_secs:
         return base
-    return base * (seconds_left / window_secs)
+    safety_raw = float(min_floor)
+    safety = safety_raw if math.isfinite(safety_raw) and safety_raw > 0 else 0.0
+    return min(base, max(safety, base * (seconds_left / window_secs)))
 CREDIT_ROW_NAME = "claude_credit"
 CREDIT_ROW_LABEL = "Claude API credit (Cr)"
 CREDIT_SURPLUS_MIN_LEFT_PERCENT = 10
@@ -3806,7 +3812,7 @@ def usage_plan_state(row: UsageRow, now: int) -> str:
             window = replace(window, resets_at=earliest.expires_at)
     health = _lane_health(window, now)
     if (
-        remaining > 0
+        remaining > WEEKLY_SAFETY_FLOOR
         and window.window_seconds > SURPLUS_RESET_WINDOW_SECS
         and window.resets_at - now <= SURPLUS_RESET_WINDOW_SECS
         and health is not None

@@ -592,6 +592,9 @@ class UsageCommandTests(HermeticUsageTests):
         two_days = 48 * 3_600
         cases = (
             ("no remaining quota", window(100, 0, 3_600), "conserve"),
+            ("at 3% safety floor near reset is not surplus", window(97, 3, 3_600), "on_pace"),
+            ("below 3% safety floor near reset", window(98, 2, 3_600), "conserve"),
+            ("above 3% safety floor near reset is surplus", window(96, 4, 3_600), "surplus"),
             # A long synthetic window keeps health above 2 even past the reset limit.
             (
                 "reset just outside 48 hours",
@@ -632,9 +635,10 @@ class UsageCommandTests(HermeticUsageTests):
             ("20h tapers linearly", 20, 20.0 * (20 / 48)),
             ("19.7h live Ultra case", 19.7, 20.0 * (19.7 / 48)),
             ("12h tapers to quarter", 12, 5.0),
-            ("6h tapers linearly", 6, 2.5),
-            ("3h tapers linearly", 3, 1.25),
-            ("1h stays strictly positive", 1, 20.0 / 48),
+            ("7.2h hits 3% safety floor", 7.2, 3.0),
+            ("6h clamps at 3% safety floor", 6, 3.0),
+            ("3h clamps at 3% safety floor", 3, 3.0),
+            ("1h clamps at 3% safety floor", 1, 3.0),
         )
         for label, hours, expected in cases_20:
             with self.subTest(base=20, label=label):
@@ -642,7 +646,7 @@ class UsageCommandTests(HermeticUsageTests):
                     20, NOW + int(hours * 3_600), NOW
                 )
                 self.assertAlmostEqual(actual, expected, places=6)
-                self.assertGreater(actual, 0.0)
+                self.assertGreaterEqual(actual, 3.0)
 
         cases_25 = (
             ("66h holds full 25% floor", 66, 25.0),
@@ -650,8 +654,9 @@ class UsageCommandTests(HermeticUsageTests):
             ("24h tapers to 12.5%", 24, 12.5),
             ("19.7h tapers linearly", 19.7, 25.0 * (19.7 / 48)),
             ("6h tapers to 3.125%", 6, 3.125),
-            ("3h tapers to 1.5625%", 3, 1.5625),
-            ("1h stays strictly positive", 1, 25.0 / 48),
+            ("5.76h hits 3% safety floor", 5.76, 3.0),
+            ("3h clamps at 3% safety floor", 3, 3.0),
+            ("1h clamps at 3% safety floor", 1, 3.0),
         )
         for label, hours, expected in cases_25:
             with self.subTest(base=25, label=label):
@@ -659,7 +664,12 @@ class UsageCommandTests(HermeticUsageTests):
                     25, NOW + int(hours * 3_600), NOW
                 )
                 self.assertAlmostEqual(actual, expected, places=6)
-                self.assertGreater(actual, 0.0)
+                self.assertGreaterEqual(actual, 3.0)
+
+        # Clamping never raises a base floor smaller than the safety cushion.
+        self.assertEqual(
+            quota.effective_weekly_floor(2, NOW + 24 * 3_600, NOW), 2.0
+        )
 
         for label, bad_reset in (
             ("missing", None),
@@ -681,16 +691,26 @@ class UsageCommandTests(HermeticUsageTests):
                 )
 
     def test_surplus_always_clears_effective_weekly_floor(self) -> None:
-        for hours in (48, 36, 24, 19.7, 12, 6, 3, 2.5, 1):
+        for hours in (48, 36, 24, 19.7, 12, 7.2, 6, 5.76, 3, 2.5, 1):
             seconds_left = int(hours * 3_600)
-            # Surplus requires remaining_frac >= 2.0 * (seconds_left / 604800).
-            surplus_pct = 2.0 * (seconds_left / quota.ROUTE_WINDOW_SECONDS) * 100.0
-            with self.subTest(hours=hours):
-                for base in (20, 25):
-                    floor = quota.effective_weekly_floor(
-                        base, NOW + seconds_left, NOW
+            for provider in ("antigravity", "codex"):
+                for remaining in range(101):
+                    row = quota.UsageRow(
+                        provider,
+                        provider,
+                        window(100 - remaining, remaining, seconds_left),
+                        False,
+                        None,
                     )
-                    self.assertGreater(surplus_pct, floor)
+                    state = quota.usage_plan_state(row, NOW)
+                    if remaining <= 3:
+                        self.assertNotEqual(state, "surplus")
+                    if state == "surplus":
+                        for base in (20, 25):
+                            floor = quota.effective_weekly_floor(
+                                base, NOW + seconds_left, NOW
+                            )
+                            self.assertGreater(remaining, floor)
 
     def test_plan_state_codex_banked_reset_tapers_weekly_floor(self) -> None:
         weekly = window(88, 12, 5 * 86_400)
@@ -701,6 +721,17 @@ class UsageCommandTests(HermeticUsageTests):
         # Without banked reset, 12% at 5 days out stays conserved.
         no_credit_row = quota.UsageRow("codex", "Cx", weekly, False, None)
         self.assertEqual(quota.usage_plan_state(no_credit_row, NOW), "conserve")
+
+        # Below 3% safety floor stays conserved even with an imminent banked reset.
+        low_row = quota.UsageRow(
+            "codex",
+            "Cx",
+            window(98, 2, 5 * 86_400),
+            False,
+            None,
+            (quota.CodexResetCredit(NOW + 3_600),),
+        )
+        self.assertEqual(quota.usage_plan_state(low_row, NOW), "conserve")
 
         # Zero remaining never clears even with an imminent banked reset.
         zero_row = quota.UsageRow(
@@ -731,13 +762,20 @@ class UsageCommandTests(HermeticUsageTests):
                 window(92, 8, int(19.7 * 3_600)),
                 "conserve",
             ),
-            ("3% above tapered floor at 6h", window(97, 3, 6 * 3_600), "on_pace"),
-            ("2% below tapered floor at 6h", window(98, 2, 6 * 3_600), "conserve"),
-            ("2% above tapered floor at 3h", window(98, 2, 3 * 3_600), "on_pace"),
-            ("1% below tapered floor at 3h", window(99, 1, 3 * 3_600), "conserve"),
-            ("1% above tapered floor at 1h", window(99, 1, 3_600), "on_pace"),
+            ("4% above 3% safety floor at 6h", window(96, 4, 6 * 3_600), "on_pace"),
+            ("3% at 3% safety floor at 6h", window(97, 3, 6 * 3_600), "conserve"),
+            ("4% surplus above 3% floor at 3h", window(96, 4, 3 * 3_600), "surplus"),
+            ("3% at 3% safety floor at 3h", window(97, 3, 3 * 3_600), "conserve"),
+            ("4% surplus at 2.5h wins", window(96, 4, int(2.5 * 3_600)), "surplus"),
+            (
+                "3% at 2.5h stays conserved at 3% safety floor",
+                window(97, 3, int(2.5 * 3_600)),
+                "conserve",
+            ),
+            ("4% surplus at 1h wins", window(96, 4, 3_600), "surplus"),
+            ("3% at 1h stays conserved", window(97, 3, 3_600), "conserve"),
+            ("1% at 1h stays conserved", window(99, 1, 3_600), "conserve"),
             ("0% always conserved at 1h", window(100, 0, 3_600), "conserve"),
-            ("3% surplus at 2.5h wins", window(97, 3, int(2.5 * 3_600)), "surplus"),
             ("20% surplus takes precedence", window(80, 20, 12 * 3_600), "surplus"),
             ("6% surplus near reset wins", window(94, 6, 4 * 3_600), "surplus"),
         )

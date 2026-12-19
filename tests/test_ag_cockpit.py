@@ -1022,6 +1022,10 @@ class CockpitImportTests(unittest.TestCase):
             quota.ANTIGRAVITY_WEEKLY_RESERVE_FLOOR,
         )
         self.assertEqual(
+            cockpit.WEEKLY_SAFETY_FLOOR,
+            quota.WEEKLY_SAFETY_FLOOR,
+        )
+        self.assertEqual(
             cockpit.SURPLUS_RESET_WINDOW_SECS,
             quota.SURPLUS_RESET_WINDOW_SECS,
         )
@@ -1066,11 +1070,13 @@ class CockpitImportTests(unittest.TestCase):
                 ("10% with 24h left spills", 24, 10, "opus"),
                 ("12% with 19.7h left stays on Neon", 19.7, 12, "neon"),
                 ("8% with 19.7h left spills", 19.7, 8, "opus"),
-                ("3% with 6h left stays on Neon", 6, 3, "neon"),
-                ("2% with 6h left spills", 6, 2, "opus"),
-                ("2% with 3h left stays on Neon", 3, 2, "neon"),
-                ("1% with 3h left spills", 3, 1, "opus"),
-                ("1% with 1h left stays on Neon", 1, 1, "neon"),
+                ("4% with 6h left stays on Neon", 6, 4, "neon"),
+                ("3% with 6h left spills at 3% floor", 6, 3, "opus"),
+                ("4% with 3h left stays on Neon", 3, 4, "neon"),
+                ("3% with 3h left spills at 3% floor", 3, 3, "opus"),
+                ("4% with 1h left stays on Neon", 1, 4, "neon"),
+                ("3% with 1h left spills at 3% floor", 1, 3, "opus"),
+                ("1% with 1h left spills", 1, 1, "opus"),
                 ("0% with 1h left spills", 1, 0, "opus"),
             ):
                 with self.subTest(label=label):
