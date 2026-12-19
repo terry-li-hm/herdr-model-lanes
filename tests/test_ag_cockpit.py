@@ -14,7 +14,7 @@ import ag_cockpit as cockpit
 import herdr_model_lanes as quota
 
 NOW = 1_700_000_000
-WEEKLY_RESET = NOW + 86_400
+WEEKLY_RESET = NOW + 4 * 86_400
 SESSION_RESET = NOW + 3_600
 PRO_COMMAND = ("agy", "--vivesca-profile=pro")
 PRO_REASON = "spillover_weekly_floor_to_pro"
@@ -309,7 +309,7 @@ class CockpitTests(unittest.TestCase):
         ):
             for key in ("gemini_weekly", "gemini"):
                 with self.subTest(key=key, capture=capture, reset=reset):
-                    window = ag_window(15, reset)
+                    window = ag_window(5, reset)
                     del window["window_seconds"]
                     payload = {
                         "fetched_at": capture,
@@ -1021,6 +1021,66 @@ class CockpitImportTests(unittest.TestCase):
             cockpit.ANTIGRAVITY_WEEKLY_RESERVE_FLOOR,
             quota.ANTIGRAVITY_WEEKLY_RESERVE_FLOOR,
         )
+        self.assertEqual(
+            cockpit.ANTIGRAVITY_WEEKLY_SAFETY_FLOOR,
+            quota.ANTIGRAVITY_WEEKLY_SAFETY_FLOOR,
+        )
+        for resets_at in (
+            None,
+            NOW + 4 * 86_400,
+            NOW + 24 * 3_600,
+            NOW + 20 * 3_600,
+            NOW + 6 * 3_600,
+        ):
+            with self.subTest(resets_at=resets_at):
+                self.assertEqual(
+                    cockpit.antigravity_weekly_reserve_floor(resets_at, NOW),
+                    quota.antigravity_weekly_reserve_floor(resets_at, NOW),
+                )
+
+    def test_tapered_weekly_floor_near_reset(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            state_dir = root / "state"
+            state_dir.mkdir()
+            profile = root / cockpit.CLAUDE_MAIN_PROFILE_DIRNAME
+            profile.mkdir()
+            write_json(
+                state_dir / "profiles" / cockpit.CLAUDE_MAIN_PROFILE_DIRNAME / "claude-statusline.json",
+                {
+                    "captured_at": NOW - 60,
+                    "seven_day": {"utilization": 20, "resets_at": NOW + 4 * 86_400},
+                },
+            )
+            for label, hours_left, weekly_left, expected_lane in (
+                ("12% with 20h left stays on Neon", 20, 12, "neon"),
+                ("11% with 20h left spills", 20, 11, "opus"),
+                ("6% with 6h left stays on Neon", 6, 6, "neon"),
+                ("5% with 6h left spills", 6, 5, "opus"),
+            ):
+                with self.subTest(label=label):
+                    write_json(
+                        state_dir / cockpit.ANTIGRAVITY_CACHE_FILENAME,
+                        {
+                            "fetched_at": NOW - 60,
+                            "gemini_weekly": {
+                                "used_percent": 100 - weekly_left,
+                                "remaining_percent": weekly_left,
+                                "resets_at": NOW + hours_left * 3_600,
+                                "window_seconds": cockpit.ROUTE_WINDOW_SECONDS,
+                            },
+                            "gemini_session": {
+                                "used_percent": 20,
+                                "remaining_percent": 80,
+                                "resets_at": SESSION_RESET,
+                                "window_seconds": cockpit.SESSION_WINDOW_SECONDS,
+                            },
+                        },
+                    )
+                    launch = cockpit.decide_cockpit_launch(
+                        state_dir, now=NOW, home_dir=root
+                    )
+                    self.assertEqual(launch.lane, expected_lane)
 
     def test_cockpit_does_not_contain_credential_operations(self):
         source = Path(cockpit.__file__).read_text(encoding="utf-8")

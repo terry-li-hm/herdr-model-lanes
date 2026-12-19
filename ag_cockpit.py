@@ -15,7 +15,27 @@ from pathlib import Path
 ANTIGRAVITY_CACHE_FILENAME = "antigravity-quota.json"
 ANTIGRAVITY_PRO_CACHE_FILENAME = "antigravity-pro-quota.json"
 ANTIGRAVITY_WEEKLY_RESERVE_FLOOR = 20
+ANTIGRAVITY_WEEKLY_SAFETY_FLOOR = 5
+PLANNING_HEALTH_FLOOR = 0.95
 ROUTE_WINDOW_SECONDS = 604_800
+
+
+def antigravity_weekly_reserve_floor(
+    resets_at: int | None,
+    now: int,
+    window_seconds: int = ROUTE_WINDOW_SECONDS,
+) -> float:
+    """Return Antigravity Gemini's inclusive weekly reserve floor percentage."""
+    if resets_at is None or window_seconds <= 0:
+        return float(ANTIGRAVITY_WEEKLY_RESERVE_FLOOR)
+    seconds_left = resets_at - now
+    if seconds_left <= 0:
+        return float(ANTIGRAVITY_WEEKLY_RESERVE_FLOOR)
+    pace_floor = (seconds_left / window_seconds) * 100.0 * PLANNING_HEALTH_FLOOR
+    return min(
+        float(ANTIGRAVITY_WEEKLY_RESERVE_FLOOR),
+        max(float(ANTIGRAVITY_WEEKLY_SAFETY_FLOOR), pace_floor),
+    )
 SESSION_WINDOW_SECONDS = 18_000
 WINDOW_SPAN_SLACK_SECONDS = 3_600
 CLAUDE_MAIN_PROFILE_DIRNAME = ".claude-account6"
@@ -291,7 +311,10 @@ def _read_cockpit_antigravity(state_dir: Path | None, now: int) -> _CockpitAntig
         else:
             # Live exhaustion remains actionable without a fresh cache update.
             weekly_exhausted = (
-                weekly.remaining_percent <= ANTIGRAVITY_WEEKLY_RESERVE_FLOOR
+                weekly.remaining_percent
+                <= antigravity_weekly_reserve_floor(
+                    weekly.resets_at, now, weekly.window_seconds
+                )
             )
             session_exhausted = (
                 session_live and session is not None and session.remaining_percent <= 0
@@ -321,9 +344,9 @@ def _has_cockpit_pro_headroom(state_dir: Path, now: int) -> bool:
 
     # Require both named windows and their durations; the tightest-only field
     # cannot establish headroom in both windows.
-    for key, seconds, reserve in (
-        ("gemini_weekly", ROUTE_WINDOW_SECONDS, ANTIGRAVITY_WEEKLY_RESERVE_FLOOR),
-        ("gemini_session", SESSION_WINDOW_SECONDS, 0),
+    for key, seconds, use_tapered_floor in (
+        ("gemini_weekly", ROUTE_WINDOW_SECONDS, True),
+        ("gemini_session", SESSION_WINDOW_SECONDS, False),
     ):
         try:
             window = _cockpit_antigravity_window(doc.get(key))
@@ -332,7 +355,6 @@ def _has_cockpit_pro_headroom(state_dir: Path, now: int) -> bool:
         if (
             window.window_seconds != seconds
             or window.used_percent + window.remaining_percent != 100
-            or window.remaining_percent <= reserve
         ):
             return False
         # Normalization permits a null reset only for a fully unused bucket.
@@ -340,6 +362,13 @@ def _has_cockpit_pro_headroom(state_dir: Path, now: int) -> bool:
         if reset is not None and (
             reset <= now or not _plausible_window_span(fetched_at, reset, seconds)
         ):
+            return False
+        reserve = (
+            antigravity_weekly_reserve_floor(reset, now, seconds)
+            if use_tapered_floor
+            else 0
+        )
+        if window.remaining_percent <= reserve:
             return False
     return True
 
@@ -427,7 +456,10 @@ def decide_cockpit_launch(
     else:
         weekly_exhausted = (
             antigravity.weekly_remaining is not None
-            and antigravity.weekly_remaining <= ANTIGRAVITY_WEEKLY_RESERVE_FLOOR
+            and antigravity.weekly_remaining
+            <= antigravity_weekly_reserve_floor(
+                antigravity.weekly_resets_at, now, ROUTE_WINDOW_SECONDS
+            )
         )
         session_exhausted = (
             antigravity.session_live

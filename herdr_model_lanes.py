@@ -171,6 +171,30 @@ SURPLUS_HEALTH = 2.0
 SURPLUS_RESET_WINDOW_SECS = 48 * 3_600
 PLANNING_HEALTH_FLOOR = 0.95
 ANTIGRAVITY_WEEKLY_RESERVE_FLOOR = 20
+ANTIGRAVITY_WEEKLY_SAFETY_FLOOR = 5
+
+
+def antigravity_weekly_reserve_floor(
+    resets_at: int | None,
+    now: int,
+    window_seconds: int = ROUTE_WINDOW_SECONDS,
+) -> float:
+    """Return Antigravity Gemini's inclusive weekly reserve floor percentage.
+
+    Holds at 20% through most of the week and tapers linearly with the 0.95
+    planning health pace inside the final ~35 hours down to a 5% safety floor
+    before a confirmed reset.
+    """
+    if resets_at is None or window_seconds <= 0:
+        return float(ANTIGRAVITY_WEEKLY_RESERVE_FLOOR)
+    seconds_left = resets_at - now
+    if seconds_left <= 0:
+        return float(ANTIGRAVITY_WEEKLY_RESERVE_FLOOR)
+    pace_floor = (seconds_left / window_seconds) * 100.0 * PLANNING_HEALTH_FLOOR
+    return min(
+        float(ANTIGRAVITY_WEEKLY_RESERVE_FLOOR),
+        max(float(ANTIGRAVITY_WEEKLY_SAFETY_FLOOR), pace_floor),
+    )
 CREDIT_ROW_NAME = "claude_credit"
 CREDIT_ROW_LABEL = "Claude API credit (Cr)"
 CREDIT_SURPLUS_MIN_LEFT_PERCENT = 10
@@ -3769,9 +3793,10 @@ def usage_plan_state(row: UsageRow, now: int) -> str:
     ):
         return "surplus"
     if row.name == "antigravity" and window.window_seconds > SURPLUS_RESET_WINDOW_SECS:
-        return (
-            "conserve" if remaining <= ANTIGRAVITY_WEEKLY_RESERVE_FLOOR else "on_pace"
+        floor = antigravity_weekly_reserve_floor(
+            window.resets_at, now, window.window_seconds
         )
+        return "conserve" if remaining <= floor else "on_pace"
     if remaining < 20 or health is None or health < PLANNING_HEALTH_FLOOR:
         return "conserve"
     return "on_pace"
