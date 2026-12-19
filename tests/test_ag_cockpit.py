@@ -1056,7 +1056,10 @@ class CockpitImportTests(unittest.TestCase):
             profile = root / cockpit.CLAUDE_MAIN_PROFILE_DIRNAME
             profile.mkdir()
             write_json(
-                state_dir / "profiles" / cockpit.CLAUDE_MAIN_PROFILE_DIRNAME / "claude-statusline.json",
+                state_dir
+                / "profiles"
+                / cockpit.CLAUDE_MAIN_PROFILE_DIRNAME
+                / "claude-statusline.json",
                 {
                     "captured_at": NOW - 60,
                     "seven_day": {"utilization": 20, "resets_at": NOW + 4 * 86_400},
