@@ -6,7 +6,6 @@ import os
 import sys
 import tempfile
 import unittest
-from datetime import UTC, datetime
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Self
@@ -35,39 +34,12 @@ def setUpModule() -> None:
     os.environ.pop("COLUMNS", None)
 
 
-def _bucket(
-    remaining_fraction: object,
-    *,
-    reset_in_secs: int = 17_640,
-    reset_time: str | None = None,
-    **extra: object,
-) -> dict:
+def _bucket(remaining_fraction: float, **extra: object) -> dict:
     """Documented bucket shape: remaining fraction plus one reset source."""
-    value: dict = {"remaining_fraction": remaining_fraction}
-    if reset_time is not None:
-        value["reset_time"] = reset_time
-    else:
-        value["reset_in_seconds"] = reset_in_secs
-    value.update(extra)
-    return value
-
-
-def _iso(epoch: int) -> str:
-    return datetime.fromtimestamp(epoch, tz=UTC).strftime("%Y-%m-%dT%H:%M:%SZ")
-
-
-def _cached_window(
-    used_percent: int,
-    remaining_percent: int,
-    resets_at: int | None,
-    window_seconds: int,
-) -> dict:
-    """The four-key window shape antigravity-quota.json stores."""
     return {
-        "used_percent": used_percent,
-        "remaining_percent": remaining_percent,
-        "resets_at": resets_at,
-        "window_seconds": window_seconds,
+        "remaining_fraction": remaining_fraction,
+        "reset_in_seconds": 17_640,
+        **extra,
     }
 
 
@@ -89,11 +61,12 @@ def _payload(quota: object | None = None, **extra: object) -> dict:
 
 
 def _live_quota() -> dict:
+    """Four live buckets; none of them may reach the rendered line."""
     return {
         "gemini-5h": _bucket(0.99),
-        "gemini-weekly": _bucket(0.86, reset_in_secs=514_800),
+        "gemini-weekly": _bucket(0.86, reset_in_seconds=514_800),
         "3p-5h": _bucket(0.55),
-        "3p-weekly": _bucket(0.78, reset_in_secs=514_800),
+        "3p-weekly": _bucket(0.78, reset_in_seconds=514_800),
     }
 
 
@@ -130,121 +103,6 @@ class _Stdio:
         return self.err.buffer.getvalue().decode("utf-8")
 
 
-class QuotaNormalizationTests(unittest.TestCase):
-    NOW = 1_795_341_005
-
-    def _windows(self, quota: object) -> dict:
-        return collector.parse_quota_document({"quota": quota}, self.NOW)
-
-    def test_normalizes_remaining_fraction_and_reset_time(self) -> None:
-        windows = self._windows(
-            {"gemini-weekly": _bucket(0.86, reset_time="2026-11-23T08:48:15Z")}
-        )
-
-        self.assertEqual(
-            windows["gemini-weekly"],
-            {
-                "remaining_fraction": 0.86,
-                "used_percent": 14,
-                "remaining_percent": 86,
-                "resets_at": int(
-                    datetime.fromisoformat("2026-11-23T08:48:15Z").timestamp()
-                ),
-                "window_seconds": collector.WEEKLY_WINDOW_SECONDS,
-            },
-        )
-
-    def test_normalizes_untouched_epoch_zero_without_a_reset_clock(self) -> None:
-        windows = self._windows(
-            {"3p-weekly": _bucket(1.0, reset_time="1970-01-01T00:00:00Z")}
-        )
-
-        self.assertEqual(
-            windows,
-            {
-                "3p-weekly": {
-                    "remaining_fraction": 1.0,
-                    **_cached_window(0, 100, None, 604_800),
-                }
-            },
-        )
-
-    def test_reset_in_seconds_is_used_when_reset_time_is_absent(self) -> None:
-        windows = self._windows({"gemini-5h": _bucket(0.5, reset_in_secs=900)})
-
-        self.assertEqual(windows["gemini-5h"]["resets_at"], self.NOW + 900)
-        self.assertEqual(windows["gemini-5h"]["window_seconds"], 18_000)
-
-    def test_reset_time_wins_over_reset_in_seconds(self) -> None:
-        windows = self._windows(
-            {
-                "gemini-weekly": _bucket(
-                    0.5, reset_time=_iso(self.NOW + 3_600), reset_in_secs=99_999
-                )
-            }
-        )
-
-        self.assertEqual(windows["gemini-weekly"]["resets_at"], self.NOW + 3_600)
-
-    def test_tolerates_tiny_past_skew_but_rejects_old_resets(self) -> None:
-        skew = self._windows(
-            {"gemini-weekly": _bucket(0.5, reset_time=_iso(self.NOW - 30))}
-        )
-        stale = self._windows(
-            {"gemini-weekly": _bucket(0.5, reset_time=_iso(self.NOW - 120))}
-        )
-
-        self.assertIn("gemini-weekly", skew)
-        self.assertNotIn("gemini-weekly", stale)
-
-    def test_rejects_implausible_or_malformed_buckets(self) -> None:
-        cases = [
-            {"remaining_fraction": 1.5, "reset_in_seconds": 900},
-            {"remaining_fraction": -0.1, "reset_in_seconds": 900},
-            {"remaining_fraction": "80", "reset_in_seconds": 900},
-            {"remaining_fraction": True, "reset_in_seconds": 900},
-            {"remaining_fraction": float("nan"), "reset_in_seconds": 900},
-            {"remaining_fraction": float("inf"), "reset_in_seconds": 900},
-            {"remaining_fraction": 0.5},
-            {"remaining_fraction": 0.5, "reset_time": "next tuesday"},
-            {"remaining_fraction": 0.5, "reset_time": 12345},
-            {"remaining_fraction": 0.5, "reset_time": ""},
-            {"remaining_fraction": 0.5, "reset_in_seconds": float("nan")},
-            {"remaining_fraction": 0.5, "reset_in_seconds": -5_000},
-            {"remaining_fraction": 0.5, "reset_in_seconds": 366 * 86_400},
-            _bucket(0.9, reset_time="1970-01-01T00:00:00Z"),
-            _bucket(0.9999, reset_time="1970-01-01T00:00:00Z"),
-            _bucket(1, reset_time="1970-01-01T00:00:00+00:00"),
-            {"remaining_fraction": 1},
-            "not-a-bucket",
-        ]
-        for bad in cases:
-            with self.subTest(bucket=bad):
-                self.assertEqual(self._windows({"gemini-weekly": bad}), {})
-
-    def test_window_seconds_follow_the_bucket_id(self) -> None:
-        cases = {
-            "gemini-5h": 18_000,
-            "3p-5h": 18_000,
-            "gemini-weekly": 604_800,
-            "3p-weekly": 604_800,
-            "gemini-monthly": 604_800,
-        }
-        for bucket_id, window_seconds in cases.items():
-            with self.subTest(bucket_id=bucket_id):
-                windows = self._windows({bucket_id: _bucket(0.5)})
-                self.assertEqual(windows[bucket_id]["window_seconds"], window_seconds)
-
-    def test_absent_or_non_mapping_quota_yields_no_windows(self) -> None:
-        for document in ({}, {"quota": None}, {"quota": "nope"}, {"quota": []}):
-            with self.subTest(document=document):
-                self.assertEqual(collector.parse_quota_document(document, self.NOW), {})
-
-    def test_non_object_payload_is_an_error(self) -> None:
-        with self.assertRaisesRegex(collector.StatuslineError, "not an object"):
-            collector.parse_quota_document(["nope"], self.NOW)
-
-
 class CollectorMainTests(unittest.TestCase):
     NOW = 1_795_341_005
 
@@ -261,10 +119,8 @@ class CollectorMainTests(unittest.TestCase):
         os.environ.pop("MODEL_LANES_RENDER_CACHE", None)
 
     def _seed_quota_cache(self) -> bytes:
-        prior = {
-            "gemini": _cached_window(44, 56, self.NOW + 5 * 86_400, 604_800),
-            "fetched_at": self.NOW - 120,
-        }
+        """A prior quota cache that a render must leave byte for byte."""
+        prior = {"gemini": {"used_percent": 44, "remaining_percent": 56}}
         content = (json.dumps(prior, indent=2) + "\n").encode()
         self.cache.write_bytes(content)
         return content
@@ -282,23 +138,25 @@ class CollectorMainTests(unittest.TestCase):
 
         self.assertEqual(rc, 0)
         self.assertEqual(errors, "")
-        self.assertEqual(
-            output,
-            "Neon 4 xhigh | ctx 61K | 5h 99% (4h54m) | 7d 86% (5d23h)"
-            " | 3p 78% | 1t 1sub\n",
-        )
+        self.assertEqual(output, "Neon 4 xhigh | ctx 61K | 1t 1sub\n")
         self.assertEqual(list(self.state.iterdir()), [])
 
-    def test_working_session_with_new_quota_keeps_prior_cache_byte_for_byte(
-        self,
-    ) -> None:
-        before = self._seed_quota_cache()
-        with mock.patch.object(collector.time, "time", return_value=self.NOW):
-            rc, output, errors = self._run(json.dumps(_payload(_live_quota())).encode())
+    def test_quota_in_stdin_is_never_rendered(self) -> None:
+        payload = _payload(_live_quota())
+        rc, output, errors = self._run(json.dumps(payload).encode())
 
         self.assertEqual(rc, 0)
         self.assertEqual(errors, "")
-        self.assertIn("7d 86%", output)
+        self.assertEqual(output, "Neon 4 xhigh | ctx 61K | 1t\n")
+        self.assertNotIn("%", output)
+
+    def test_quota_in_stdin_keeps_prior_cache_byte_for_byte(self) -> None:
+        before = self._seed_quota_cache()
+        rc, output, errors = self._run(json.dumps(_payload(_live_quota())).encode())
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(errors, "")
+        self.assertEqual(output, "Neon 4 xhigh | ctx 61K | 1t\n")
         self.assertEqual(self.cache.read_bytes(), before)
 
     def test_oversize_input_is_refused_without_persistence(self) -> None:
@@ -325,19 +183,17 @@ class CollectorMainTests(unittest.TestCase):
         self.assertIn("not an object", errors)
         self.assertFalse(self.cache.exists())
 
-    def test_absent_quota_renders_na_and_keeps_prior_cache(self) -> None:
+    def test_absent_quota_renders_session_state_and_keeps_prior_cache(self) -> None:
         before = self._seed_quota_cache()
 
         rc, output, _ = self._run(json.dumps(_payload()).encode())
 
         self.assertEqual(rc, 0)
-        self.assertIn("5h n/a", output)
-        self.assertIn("7d n/a", output)
+        self.assertEqual(output, "Neon 4 xhigh | ctx 61K | 1t\n")
         self.assertEqual(self.cache.read_bytes(), before)
 
-    def test_invalid_buckets_never_overwrite_prior_cache(self) -> None:
+    def test_malformed_quota_buckets_change_nothing_and_never_write(self) -> None:
         before = self._seed_quota_cache()
-
         cases = [
             {"remaining_fraction": 1.5, "reset_in_seconds": 900},
             {"remaining_fraction": 0.5, "reset_in_seconds": -9_000},
@@ -347,16 +203,20 @@ class CollectorMainTests(unittest.TestCase):
             {"remaining_fraction": 0.5, "reset_time": "tomorrow"},
             {"remaining_fraction": 0.5, "reset_in_seconds": float("inf")},
             "not-a-bucket",
+            None,
+            "nope",
+            [],
         ]
         for bad in cases:
-            with self.subTest(bucket=bad):
-                rc, output, _ = self._run(
+            with self.subTest(quota=bad):
+                rc, output, errors = self._run(
                     json.dumps(
                         _payload({"gemini-5h": bad, "gemini-weekly": bad})
                     ).encode()
                 )
                 self.assertEqual(rc, 0)
-                self.assertIn("n/a", output)
+                self.assertEqual(errors, "")
+                self.assertEqual(output, "Neon 4 xhigh | ctx 61K | 1t\n")
                 self.assertEqual(self.cache.read_bytes(), before)
 
     def test_downstream_receives_stdin_bytes_without_shell(self) -> None:
@@ -405,6 +265,20 @@ class CollectorMainTests(unittest.TestCase):
         self.assertIn("Neon 4 xhigh", output)
         self.assertNotIn("late", output)
 
+    def test_narrow_terminal_width_does_not_shed_segments(self) -> None:
+        outputs = []
+        for width in (None, 12, 400, "wide"):
+            with self.subTest(terminal_width=width):
+                payload = _payload(_live_quota(), terminal_width=width)
+                if width is None:
+                    payload.pop("terminal_width")
+                rc, output, errors = self._run(json.dumps(payload).encode())
+                self.assertEqual(rc, 0)
+                self.assertEqual(errors, "")
+                outputs.append(output)
+        self.assertEqual(outputs[0], "Neon 4 xhigh | ctx 61K | 1t\n")
+        self.assertEqual(set(outputs), {outputs[0]})
+
     def test_arguments_before_separator_are_a_usage_error(self) -> None:
         rc, _, errors = self._run(b"{}", ["stray", "--"])
 
@@ -414,18 +288,13 @@ class CollectorMainTests(unittest.TestCase):
 
 
 class RenderSegmentsTests(unittest.TestCase):
-    """Model, effort, context depth, quota pools and activity counts."""
-
-    NOW = 1_795_341_005
+    """Model, effort, context depth and activity counts."""
 
     def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        patcher = mock.patch.dict(
-            os.environ, {"HERDR_PLUGIN_STATE_DIR": str(Path(self._tmp.name))}
-        )
+        patcher = mock.patch.dict(os.environ, {"NO_COLOR": "1"})
         patcher.start()
         self.addCleanup(patcher.stop)
+        os.environ.pop("COLUMNS", None)
 
     def _document(self, **extra: object) -> dict:
         document = {
@@ -448,72 +317,44 @@ class RenderSegmentsTests(unittest.TestCase):
         document.update(extra)
         return document
 
-    def _windows(self, **buckets: object) -> dict:
-        quota = {
-            "gemini-5h": _bucket(0.99),
-            "gemini-weekly": _bucket(0.86, reset_in_secs=514_800),
-            "3p-weekly": _bucket(0.78, reset_in_secs=514_800),
-        }
-        quota.update(buckets)
-        return collector.parse_quota_document({"quota": quota}, self.NOW)
+    def _bare(self, **extra: object) -> dict:
+        """The session document with context and activity stripped."""
+        document = self._document(context_window=None, task_count=0, subagents=[])
+        document.update(extra)
+        return document
 
-    def _render(
-        self,
-        document: object | None = None,
-        windows: dict | None = None,
-        **kwargs: object,
-    ) -> str:
+    def _render(self, document: object | None = None, **kwargs: object) -> str:
         kwargs.setdefault("color", False)
         return collector.render_status_line(
-            document if document is not None else self._document(),
-            windows if windows is not None else self._windows(),
-            self.NOW,
-            **kwargs,
+            self._document() if document is None else document, **kwargs
         )
 
     def test_full_line(self) -> None:
         line = self._render()
 
-        self.assertEqual(
-            line,
-            "Neon 4 xhigh | ctx 143K | 5h 99% (4h54m) | 7d 86% (5d23h)"
-            " | 3p 78% | 2t 2sub",
-        )
+        self.assertEqual(line, "Neon 4 xhigh | ctx 143K | 2t 2sub")
         self.assertTrue(line.isascii())
 
     def test_shortens_common_model_labels(self) -> None:
         cases = {
-            "Gemini 4 Neon (XHigh)": ("Neon 4", "xhigh"),
-            "Gemini 4 Hydrogen (High)": ("Hydro 4", "high"),
-            "Gemini 4 Carbon (High)": ("Carbon 4", "high"),
-            "Gemini 4 Argon (Medium)": ("Argon 4", "medium"),
-            "Gemini 3.8 Flash (High)": ("Flash 3.8", "high"),
-            "Orchestrator (Neon)": ("Orch Neon", None),
-            "Orchestrator (Carbon)": ("Orch Carbon", None),
-            "Orchestrator (Argon)": ("Orch Argon", None),
-            "Claude Opus 5.5 (High)": ("Opus 5.5", "high"),
-            "Claude Sonnet 5.5 (High)": ("Sonnet 5.5", "high"),
-            "GPT-5 Pro (High)": ("GPT-5 Pro", "high"),
-            "Gemini 4 Neon": ("Neon 4", None),
+            "Gemini 4 Neon (XHigh)": "Neon 4 xhigh",
+            "Gemini 4 Hydrogen (High)": "Hydro 4 high",
+            "Gemini 4 Carbon (High)": "Carbon 4 high",
+            "Gemini 4 Argon (Medium)": "Argon 4 medium",
+            "Gemini 3.8 Flash (High)": "Flash 3.8 high",
+            "Orchestrator (Neon)": "Orch Neon",
+            "Orchestrator (Carbon)": "Orch Carbon",
+            "Orchestrator (Argon)": "Orch Argon",
+            "Claude Opus 5.5 (High)": "Opus 5.5 high",
+            "Claude Sonnet 5.5 (High)": "Sonnet 5.5 high",
+            "GPT-5 Pro (High)": "GPT-5 Pro high",
+            "Gemini 4 Neon": "Neon 4",
         }
-        for display, (name, effort) in cases.items():
+        for display, expected in cases.items():
             with self.subTest(display=display):
-                line = self._render(
-                    self._document(
-                        model={"display_name": display},
-                        context_window=None,
-                        task_count=0,
-                        subagents=[],
-                    ),
-                    windows={},
+                self.assertEqual(
+                    self._render(self._bare(model={"display_name": display})), expected
                 )
-                head = name if effort is None else f"{name} {effort}"
-                labels = (
-                    ("3p5h n/a", "3p7d n/a")
-                    if any(m in display.lower() for m in ("claude", "gpt"))
-                    else ("5h n/a", "7d n/a")
-                )
-                self.assertEqual(line, " | ".join((head, *labels)))
 
     def test_model_effort_sources_and_fallbacks(self) -> None:
         cases = [
@@ -531,165 +372,15 @@ class RenderSegmentsTests(unittest.TestCase):
             ({}, "Gemini"),
             ("Opus 4.5", "Gemini"),
         ]
-        for model, head in cases:
+        for model, expected in cases:
             with self.subTest(model=model):
-                line = self._render(
-                    self._document(
-                        model=model, context_window=None, task_count=0, subagents=[]
-                    ),
-                    windows={},
-                )
-                self.assertEqual(line, f"{head} | 5h n/a | 7d n/a")
-
-    def test_model_id_only_keeps_the_3p_pool_for_claude_ids(self) -> None:
-        line = self._render(
-            self._document(
-                model={"id": "claude-opus-5-5"},
-                context_window=None,
-                task_count=0,
-                subagents=[],
-            ),
-            windows={},
-        )
-        self.assertEqual(line, "claude-opus-5-5 | 3p5h n/a | 3p7d n/a")
-
-    def test_third_party_model_reads_the_3p_pool_with_a_gemini_summary(self) -> None:
-        document = self._document(
-            model={"id": "claude-opus-5-5", "display_name": "Claude Opus 5.5 (High)"},
-            context_window={"total_input_tokens": 61_000},
-            task_count=1,
-            subagents=[],
-        )
-        windows = collector.parse_quota_document(
-            {
-                "quota": {
-                    "3p-5h": _bucket(0.97),
-                    "3p-weekly": _bucket(0.86, reset_in_secs=514_800),
-                    "gemini-weekly": _bucket(0.86, reset_in_secs=514_800),
-                }
-            },
-            self.NOW,
-        )
-
-        line = self._render(document, windows)
-
-        self.assertEqual(
-            line,
-            "Opus 5.5 high | ctx 61K | 3p5h 97% (4h54m) | 3p7d 86% (5d23h) | G 86% | 1t",
-        )
-
-    def test_untouched_primary_pool_renders_without_countdowns(self) -> None:
-        document = {
-            "model": {"display_name": "Claude Opus 5.5"},
-            "quota": dict.fromkeys(
-                ("3p-5h", "3p-weekly"), _bucket(1, reset_time="1970-01-01T00:00:00Z")
-            ),
-        }
-        windows = collector.parse_quota_document(document, self.NOW)
-
-        self.assertEqual(
-            self._render(document, windows), "Opus 5.5 | 3p5h 100% | 3p7d 100%"
-        )
-
-    def test_a_gpt_model_id_also_switches_to_the_3p_pool(self) -> None:
-        line = self._render(
-            self._document(
-                model={"id": "gpt-5-pro"},
-                context_window=None,
-                task_count=0,
-                subagents=[],
-            ),
-            windows={},
-        )
-
-        self.assertEqual(line, "gpt-5-pro | 3p5h n/a | 3p7d n/a")
-
-    def test_gemini_summary_of_an_unused_3p_pool_is_omitted(self) -> None:
-        windows = self._windows(**{"3p-weekly": _bucket(1.0, reset_in_secs=514_800)})
-
-        line = self._render(windows=windows)
-
-        self.assertNotIn("3p 100%", line)
-        self.assertEqual(
-            line,
-            "Neon 4 xhigh | ctx 143K | 5h 99% (4h54m) | 7d 86% (5d23h) | 2t 2sub",
-        )
-
-    def test_gemini_summary_shows_even_at_zero_use(self) -> None:
-        document = self._document(
-            model={"display_name": "Claude Opus 5.5 (High)"}, task_count=0, subagents=[]
-        )
-        windows = collector.parse_quota_document(
-            {
-                "quota": {
-                    "3p-5h": _bucket(0.97),
-                    "3p-weekly": _bucket(0.86, reset_in_secs=514_800),
-                    "gemini-weekly": _bucket(1.0, reset_in_secs=514_800),
-                }
-            },
-            self.NOW,
-        )
-
-        line = self._render(document, windows)
-
-        self.assertIn("G 100%", line)
-        self.assertTrue(line.endswith("G 100%"))
-
-    def test_countdown_formats_match_the_claude_collector(self) -> None:
-        cases = {
-            0: "(0s)",
-            45: "(45s)",
-            720: "(12m)",
-            17_640: "(4h54m)",
-            514_800: "(5d23h)",
-        }
-        for offset, expected in cases.items():
-            with self.subTest(offset=offset):
-                windows = self._windows(
-                    **{"gemini-5h": _bucket(0.99, reset_in_secs=offset)}
-                )
-                line = self._render(windows=windows)
-                self.assertIn(f"5h 99% {expected}", line)
-
-    def test_readings_near_a_limit_are_coloured(self) -> None:
-        warn, high, reset = (
-            collector.ANSI_WARN,
-            collector.ANSI_HIGH,
-            collector.ANSI_RESET,
-        )
-        document = self._document(
-            model={"display_name": "Gemini 4 Argon (Medium)"},
-            context_window={"current_usage": {"input_tokens": 143_200}},
-        )
-        windows = self._windows(
-            **{
-                "gemini-5h": _bucket(0.30),
-                "gemini-weekly": _bucket(0.10, reset_in_secs=514_800),
-                "3p-weekly": _bucket(0.05, reset_in_secs=514_800),
-            }
-        )
-
-        line = self._render(document, windows, color=True)
-
-        self.assertEqual(
-            line,
-            f"Argon 4 medium | ctx 143K | {warn}5h 30% (4h54m){reset}"
-            f" | {high}7d 10% (5d23h){reset} | {high}3p 5%{reset} | 2t 2sub",
-        )
-
-    def test_eight_percent_remaining_is_high_in_both_pools(self) -> None:
-        high, reset = collector.ANSI_HIGH, collector.ANSI_RESET
-        windows = self._windows(
-            **{"gemini-5h": _bucket(0.08), "3p-weekly": _bucket(0.08)}
-        )
-        line = self._render(windows=windows, color=True)
-
-        self.assertIn(f"{high}5h 8% (4h54m){reset}", line)
-        self.assertIn(f"{high}3p 8%{reset}", line)
+                self.assertEqual(self._render(self._bare(model=model)), expected)
 
     def test_calm_readings_carry_no_escape_codes_even_with_colour_on(self) -> None:
         document = self._document(model={"display_name": "Gemini 4 Argon (Medium)"})
-        self.assertNotIn("\033", self._render(document, color=True))
+        self.assertEqual(
+            self._render(document, color=True), "Argon 4 medium | ctx 143K | 2t 2sub"
+        )
 
     def test_no_color_environment_variable_disables_colour(self) -> None:
         document = self._document(
@@ -705,11 +396,22 @@ class RenderSegmentsTests(unittest.TestCase):
         self.assertNotIn("\033", plain)
         self.assertIn(f"{collector.ANSI_WARN}ctx 360K", coloured)
 
-    def test_costly_effort_is_flagged_and_never_shed(self) -> None:
+    def test_costly_effort_is_flagged_yellow(self) -> None:
         warn, reset = collector.ANSI_WARN, collector.ANSI_RESET
-        line = self._render(color=True)
-        self.assertIn(f"{warn}xhigh{reset}", line)
-        self.assertEqual(self._render(columns=20), "xhigh 143K 5h 99% 7d 86% 2t 2sub")
+        self.assertEqual(collector.COSTLY_EFFORT_LEVELS, frozenset({"xhigh", "max"}))
+        for effort in sorted(collector.COSTLY_EFFORT_LEVELS):
+            with self.subTest(effort=effort):
+                line = self._render(
+                    self._bare(
+                        model={"display_name": "Gemini 4 Argon", "effort": effort}
+                    ),
+                    color=True,
+                )
+                self.assertEqual(line, f"Argon 4 {warn}{effort}{reset}")
+        plain = self._render(
+            self._bare(model={"display_name": "Gemini 4 Argon (High)"}), color=True
+        )
+        self.assertEqual(plain, "Argon 4 high")
 
     def test_context_prefers_current_usage_and_falls_back(self) -> None:
         self.assertIn("ctx 143K", self._render())
@@ -732,7 +434,7 @@ class RenderSegmentsTests(unittest.TestCase):
         self.assertIn("ctx 61K", line)
 
     def test_invalid_or_absent_context_is_omitted(self) -> None:
-        expected = "Neon 4 xhigh | 5h 99% (4h54m) | 7d 86% (5d23h) | 3p 78% | 2t 2sub"
+        expected = "Neon 4 xhigh | 2t 2sub"
         documents = [
             self._document(context_window=None),
             self._document(context_window={}),
@@ -768,127 +470,92 @@ class RenderSegmentsTests(unittest.TestCase):
                         context_window={"current_usage": {"input_tokens": tokens}}
                     )
                 )
-                self.assertIn(f"| {expected} |", line)
+                self.assertEqual(line, f"Neon 4 xhigh | {expected} | 2t 2sub")
 
-    def test_context_depth_is_coloured_at_absolute_thresholds(self) -> None:
+    def test_context_thresholds_follow_the_model_pool(self) -> None:
         warn, high, reset = (
             collector.ANSI_WARN,
             collector.ANSI_HIGH,
             collector.ANSI_RESET,
         )
-        gemini = {"id": "gemini-4-neon", "display_name": "Gemini 4 Neon (XHigh)"}
+        gemini = {"id": "gemini-4-neon", "display_name": "Gemini 4 Argon (High)"}
         third_party = {
             "id": "claude-opus-5-5",
             "display_name": "Claude Opus 5.5 (High)",
         }
         cases = [
-            (gemini, 349_999, None),
-            (gemini, 350_000, warn),
-            (gemini, 399_999, warn),
-            (gemini, 400_000, high),
-            (third_party, 199_999, None),
-            (third_party, 200_000, warn),
-            (third_party, 299_999, warn),
-            (third_party, 300_000, high),
+            (gemini, "Argon 4 high", 349_999, "ctx 350K"),
+            (gemini, "Argon 4 high", 350_000, f"{warn}ctx 350K{reset}"),
+            (gemini, "Argon 4 high", 399_999, f"{warn}ctx 400K{reset}"),
+            (gemini, "Argon 4 high", 400_000, f"{high}ctx 400K{reset}"),
+            (third_party, "Opus 5.5 high", 199_999, "ctx 200K"),
+            (third_party, "Opus 5.5 high", 200_000, f"{warn}ctx 200K{reset}"),
+            (third_party, "Opus 5.5 high", 299_999, f"{warn}ctx 300K{reset}"),
+            (third_party, "Opus 5.5 high", 300_000, f"{high}ctx 300K{reset}"),
+            (third_party, "Opus 5.5 high", 350_000, f"{high}ctx 350K{reset}"),
         ]
-        for model, tokens, level in cases:
+        for model, head, tokens, expected in cases:
             with self.subTest(model=model["id"], tokens=tokens):
                 line = self._render(
-                    self._document(
+                    self._bare(
                         model=model,
                         context_window={"current_usage": {"input_tokens": tokens}},
                     ),
                     color=True,
                 )
-                amount = collector._context_amount(tokens)
-                if level is None:
-                    self.assertNotIn(f"\033{amount}", line)
-                    self.assertIn(f"ctx {amount}", line)
-                else:
-                    self.assertIn(f"{level}ctx {amount}{reset}", line)
+                self.assertEqual(line, f"{head} | {expected}")
+
+    def test_third_party_detection_reads_id_and_display_name(self) -> None:
+        for model in (
+            {"id": "gpt-5-pro"},
+            {"display_name": "GPT-5 Pro"},
+            {"display_name": "Claude Opus 5.5"},
+        ):
+            with self.subTest(model=model):
+                line = self._render(
+                    self._bare(
+                        model=model,
+                        context_window={"current_usage": {"input_tokens": 300_000}},
+                    ),
+                    color=True,
+                )
+                self.assertIn(f"{collector.ANSI_HIGH}ctx 300K", line)
+        gemini = self._render(
+            self._bare(
+                model={"display_name": "Gemini 4 Argon (High)"},
+                context_window={"current_usage": {"input_tokens": 300_000}},
+            ),
+            color=True,
+        )
+        self.assertEqual(gemini, "Argon 4 high | ctx 300K")
 
     def test_task_and_subagent_counts(self) -> None:
         cases = [
             ((3, [{"status": "running"}, {"status": "done"}]), "3t 1sub"),
             ((1, [{"status": "done"}, "running"]), "1t"),
-            ((0, []), "3p 78%"),
-            ((None, None), "3p 78%"),
+            ((0, []), None),
+            ((None, None), None),
             (("2", [{"status": "running"}]), "1sub"),
-            ((True, None), "3p 78%"),
+            ((True, None), None),
         ]
-        for (task_count, subagents), expected_tail in cases:
+        for (task_count, subagents), expected in cases:
             with self.subTest(task_count=task_count, subagents=subagents):
                 line = self._render(
                     self._document(task_count=task_count, subagents=subagents)
                 )
-                _, _, tail = line.rpartition(" | ")
-                self.assertEqual(tail, expected_tail)
-
-    def test_detail_is_shed_in_order_as_the_terminal_narrows(self) -> None:
-        # Usable width is columns minus the four-column margin.
-        cases = {
-            None: "Neon 4 xhigh | ctx 143K | 5h 99% (4h54m) | 7d 86% (5d23h)"
-            " | 3p 78% | 2t 2sub",
-            120: "Neon 4 xhigh | ctx 143K | 5h 99% (4h54m) | 7d 86% (5d23h)"
-            " | 3p 78% | 2t 2sub",
-            80: "Neon 4 xhigh | ctx 143K | 5h 99% (4h54m) | 7d 86% (5d23h)"
-            " | 3p 78% | 2t 2sub",
-            79: "Neon 4 xhigh | ctx 143K | 5h 99% (4h54m) | 7d 86% (5d23h) | 2t 2sub",
-            69: "Neon 4 xhigh | ctx 143K | 5h 99% (4h54m) | 7d 86% | 2t 2sub",
-            61: "Neon 4 xhigh | 143K | 5h 99% (4h54m) | 7d 86% | 2t 2sub",
-            57: "Neon 4 xhigh | 143K | 5h 99% | 7d 86% | 2t 2sub",
-            49: "Neon 4 xhigh 143K 5h 99% 7d 86% 2t 2sub",
-            41: "xhigh 143K 5h 99% 7d 86% 2t 2sub",
-            40: "xhigh 143K 5h 99% 7d 86% 2t 2sub",
-            30: "xhigh 143K 5h 99% 7d 86% 2t 2sub",
-        }
-        for columns, expected in cases.items():
-            with self.subTest(columns=columns):
-                line = self._render(columns=columns)
-                self.assertEqual(line, expected)
-                if columns is not None and columns >= 40:
-                    self.assertLessEqual(
-                        len(line), columns - collector.STATUS_LINE_MARGIN_COLUMNS
-                    )
-
-    def test_plain_effort_is_shed_before_the_model(self) -> None:
-        document = self._document(model={"display_name": "Gemini 4 Argon (Medium)"})
-
-        self.assertEqual(
-            self._render(document, columns=42), "Argon 4 143K 5h 99% 7d 86% 2t 2sub"
-        )
-        self.assertEqual(
-            self._render(document, columns=36), "143K 5h 99% 7d 86% 2t 2sub"
-        )
-
-    def test_columns_come_from_the_payload_before_the_environment(self) -> None:
-        expected = "Neon 4 xhigh | 143K | 5h 99% (4h54m) | 7d 86% | 2t 2sub"
-        with mock.patch.dict(os.environ, {"COLUMNS": "200"}):
-            self.assertEqual(self._render(self._document(terminal_width=61)), expected)
-        for bad in ("wide", 0, 9, 2001, 12.5, True):
-            with self.subTest(bad=bad), mock.patch.dict(os.environ, {"COLUMNS": "61"}):
                 self.assertEqual(
-                    self._render(self._document(terminal_width=bad)), expected
+                    line,
+                    "Neon 4 xhigh | ctx 143K" + (f" | {expected}" if expected else ""),
                 )
-        environment = {k: v for k, v in os.environ.items() if k != "COLUMNS"}
-        with mock.patch.dict(os.environ, environment, clear=True):
-            self.assertIn("(5d23h)", self._render(self._document(), color=False))
 
-    def test_colour_codes_do_not_count_towards_the_width(self) -> None:
-        document = self._document(
-            context_window={"current_usage": {"input_tokens": 360_000}}
-        )
-        plain = self._render(document, columns=80)
-        coloured = self._render(document, columns=80, color=True)
-        self.assertEqual(
-            plain,
-            "Neon 4 xhigh | ctx 360K | 5h 99% (4h54m) | 7d 86% (5d23h)"
-            " | 3p 78% | 2t 2sub",
-        )
-        self.assertEqual(
-            coloured.replace(collector.ANSI_WARN, "").replace(collector.ANSI_RESET, ""),
-            plain,
-        )
+    def test_narrow_columns_in_the_environment_do_not_shed_segments(self) -> None:
+        expected = "Neon 4 xhigh | ctx 143K | 2t 2sub"
+        for raw in ("", "0", "12", "wide", "99999"):
+            with (
+                self.subTest(columns=raw),
+                mock.patch.dict(os.environ, {"COLUMNS": raw}),
+            ):
+                self.assertEqual(self._render(), expected)
 
 
 if __name__ == "__main__":

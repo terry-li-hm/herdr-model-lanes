@@ -20,26 +20,12 @@ old. The cache is therefore written only while the session's transcript has
 changed within the last minute, so an idle session can neither overwrite a
 busier session's newer reading nor stamp an old one as fresh.
 
-The rendered line reads, left to right: model and reasoning effort, context
-depth in tokens, quota remaining for the 5h and 7d windows and the model-scoped
-weekly limit when a fresh cache holds one, and a short label for a non-default
-``CLAUDE_CONFIG_DIR``. Segments whose source is absent are omitted, so the
-least important ones sit on the right where a narrow terminal truncates
-first. Readings near a limit are coloured unless ``NO_COLOR`` is set.
-
-The model-scoped weekly segment carries a signed pace mark right after its
-remaining percentage. It counts whole points below spending pace: ``Fable
-9% -10`` means spending is ten points ahead of the week; ``+0`` reads as on
-pace. The mark is shown only when the cached reading is no more than two
-hours old and its reset bounds the reading's own week. A mark below -10
-colours the segment at least yellow.
-
-Claude Code exports the terminal width as ``COLUMNS``. When the full line
-would not fit, detail is shed in a fixed order until it does: the account
-label, the weekly countdowns, the ``ctx`` label, the 5h countdown, the bar
-separators, the effort and finally the model name. The percentages, the
-pace mark and the context depth are never shed, so a phone-width pane
-still shows them.
+The rendered line shows only session-local state, left to right: model and
+reasoning effort, context depth in tokens, and a short label for a
+non-default ``CLAUDE_CONFIG_DIR``. Segments whose source is absent are
+omitted. Quota windows are never rendered; they are collected for the
+plugin's sidebar alone. A costly effort and a deep context are coloured
+unless ``NO_COLOR`` is set. The line does not adapt to the terminal width.
 
 When arguments follow ``--``, the original stdin bytes are forwarded to that
 exact argv without a shell and with a short timeout; on success the
@@ -62,15 +48,6 @@ from pathlib import Path
 
 PLUGIN_ID_PATH = "herdr/plugins/terry.herdr-model-lanes"
 CACHE_FILENAME = "claude-statusline.json"
-SCOPED_CACHE_FILENAME = "claude-scoped-limit.json"
-SCOPED_CACHE_MAX_AGE_SECS = 24 * 3600
-# A pace mark is computed only from a reading at most this old; the scoped
-# segment itself stays visible for the full 24 hours above.
-PACE_MAX_AGE_SECS = 2 * 3600
-WEEK_SECS = 7 * 24 * 3600
-# Spending above pace by more than this many points lifts the scoped
-# segment's colour to at least warn, even when utilization itself is calm.
-PACE_WARN_ABOVE = 10
 MAX_INPUT_BYTES = 1 << 20
 MAX_CACHE_BYTES = 64 * 1024
 DOWNSTREAM_TIMEOUT_SECS = 1
@@ -79,30 +56,12 @@ MAX_RESET_AHEAD_SECS = 365 * 24 * 60 * 60
 # a deep session follows tokens re-read per call, not the share of the window.
 CONTEXT_WARN_TOKENS = 150_000
 CONTEXT_HIGH_TOKENS = 200_000
-QUOTA_WARN_PERCENT = 70
-QUOTA_HIGH_PERCENT = 90
 # Efforts that drain a subscription quickly enough to deserve a visible flag.
 COSTLY_EFFORT_LEVELS = frozenset({"max"})
-SAME_RESET_TOLERANCE_SECS = 60
 MAX_ACCOUNT_LABEL_CHARS = 12
-# Claude Code indents the line by two columns and truncates two short of the
-# right edge, so the usable width is COLUMNS minus this margin.
-STATUS_LINE_MARGIN_COLUMNS = 4
 # A session whose transcript has been quiet for longer than this is idle, and
 # the windows in its payload are as old as that quiet period.
 ACTIVE_TRANSCRIPT_SECS = 60
-MIN_PLAUSIBLE_COLUMNS = 10
-MAX_PLAUSIBLE_COLUMNS = 2000
-# Detail shed, in order, when the line is wider than the terminal.
-WIDTH_REDUCTIONS = (
-    "account",
-    "weekly_countdown",
-    "context_label",
-    "five_hour_countdown",
-    "bar_separator",
-    "effort",
-    "model",
-)
 ANSI_WARN = "\033[33m"
 ANSI_HIGH = "\033[31m"
 ANSI_RESET = "\033[0m"
@@ -276,55 +235,6 @@ def save_cache(
         raise
 
 
-
-def load_scoped_limit(now: int, state_dir: str | os.PathLike[str] | None = None) -> dict | None:
-    """Return the cached model-scoped weekly limit written by claude_max_usage.
-
-    The cache is used only when ``fetched_at`` is within 24 hours and the
-    window has not reset. Returns ``{"scope", "utilization", "resets_at",
-    "fetched_at"}``.
-    """
-    path = statusline_cache_path(state_dir).with_name(SCOPED_CACHE_FILENAME)
-    try:
-        if path.stat().st_size > MAX_CACHE_BYTES:
-            return None
-        document = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, ValueError, UnicodeDecodeError):
-        return None
-    if not isinstance(document, dict):
-        return None
-    fetched_at = document.get("fetched_at")
-    if not _is_finite_number(fetched_at) or not (now - SCOPED_CACHE_MAX_AGE_SECS) <= fetched_at <= now + 60:
-        return None
-    scope = document.get("scope")
-    utilization = document.get("utilization")
-    resets_at = document.get("resets_at")
-    if not isinstance(scope, str) or not scope:
-        return None
-    if not _is_finite_number(utilization) or not 0 <= utilization <= 100:
-        return None
-    if not _is_finite_number(resets_at) or int(resets_at) <= now:
-        return None
-    return {
-        "scope": scope,
-        "utilization": utilization,
-        "resets_at": int(resets_at),
-        "fetched_at": fetched_at,
-    }
-
-def _countdown(resets_at: int, now: int) -> str:
-    seconds = max(resets_at - now, 0)
-    if seconds < 60:
-        return f"{seconds}s"
-    minutes = seconds // 60
-    if minutes < 60:
-        return f"{minutes}m"
-    hours = minutes // 60
-    if hours < 24:
-        return f"{hours}h{minutes % 60:02d}m"
-    return f"{hours // 24}d{hours % 24}h"
-
-
 def _paint(text: str, level: str | None, color: bool) -> str:
     """Wrap text in the ANSI colour for ``level`` ("warn" or "high")."""
     if not color or level is None:
@@ -338,62 +248,6 @@ def _level(value: float, warn_at: float, high_at: float) -> str | None:
     if value >= warn_at:
         return "warn"
     return None
-
-
-def _round_half_up(value: float) -> int:
-    """Round to the nearest integer with ``math.floor(value + 0.5)``."""
-    return math.floor(value + 0.5)
-
-
-def _scoped_pace(scoped: dict, now: int) -> int | None:
-    """Whole percentage points below spending pace, or None when unusable.
-
-    Subtract the elapsed share of the week from scoped utilization, round
-    with ``_round_half_up``, then negate the result. ``+10`` means spending
-    is ten points behind the week. None when ``fetched_at`` is unusable or
-    older than ``PACE_MAX_AGE_SECS``, or when ``resets_at - fetched_at``
-    does not bound the reading's own week.
-    """
-    fetched_at = scoped.get("fetched_at")
-    if not _is_finite_number(fetched_at):
-        return None
-    if now - fetched_at > PACE_MAX_AGE_SECS:
-        return None
-    remaining = scoped["resets_at"] - fetched_at
-    if not 0 < remaining <= WEEK_SECS:
-        return None
-    elapsed_share = 1 - remaining / WEEK_SECS
-    return -_round_half_up(scoped["utilization"] - 100 * elapsed_share)
-
-
-def _window_segment(
-    label: str,
-    window: dict | None,
-    now: int,
-    *,
-    countdown: bool = True,
-    pace: int | None = None,
-) -> tuple[str, str | None]:
-    """One quota window's remaining percentage as (text, colour level).
-
-    ``pace``, when not None, is the signed mark counting points below pace,
-    printed after the percentage and never shed. A mark below
-    ``-PACE_WARN_ABOVE`` lifts the colour level to at least ``warn``.
-    """
-    if window is None:
-        return f"{label} n/a", None
-    utilization = window["utilization"]
-    remaining = 100 - utilization
-    percent = int(remaining) if float(remaining).is_integer() else remaining
-    text = f"{label} {percent}%"
-    if pace is not None:
-        text += f" {pace:+d}"
-    if countdown:
-        text += f" {_countdown(window['resets_at'], now)}"
-    level = _level(utilization, QUOTA_WARN_PERCENT, QUOTA_HIGH_PERCENT)
-    if pace is not None and pace < -PACE_WARN_ABOVE and level is None:
-        level = "warn"
-    return text, level
 
 
 def _model_and_effort(document: object) -> tuple[str, str | None]:
@@ -464,112 +318,35 @@ def _account_label(config_dir: str | os.PathLike[str] | None = None) -> str | No
     return name[:MAX_ACCOUNT_LABEL_CHARS] or None
 
 
-def _terminal_columns() -> int | None:
-    """Terminal width from ``COLUMNS``, which Claude Code sets per render."""
-    raw = os.environ.get("COLUMNS", "")
-    if not raw.isascii() or not raw.isdigit():
-        return None
-    columns = int(raw)
-    if not MIN_PLAUSIBLE_COLUMNS <= columns <= MAX_PLAUSIBLE_COLUMNS:
-        return None
-    return columns
-
-
-def render_status_line(
-    document: object,
-    five_hour: dict | None,
-    seven_day: dict | None,
-    now: int,
-    *,
-    color: bool | None = None,
-    columns: int | None = None,
-) -> str:
-    """Render model, effort, context depth, quota windows and account label.
+def render_status_line(document: object, *, color: bool | None = None) -> str:
+    """Render model, effort, context depth and the account label.
 
     ``color`` defaults to on unless the ``NO_COLOR`` environment variable is
-    set to a non-empty value. ``columns`` defaults to the ``COLUMNS``
-    environment variable; when the line is wider than the terminal, detail
-    is shed in ``WIDTH_REDUCTIONS`` order until it fits or nothing is left
-    to shed. With no known width the full line is printed. The
-    model-scoped weekly segment carries a signed pace mark right after its
-    percentage, which is never shed; it is omitted when the cached reading
-    is older than ``PACE_MAX_AGE_SECS`` or its reset does not bound the
-    reading's week.
+    set to a non-empty value. Only session-local state is shown: the model
+    display name and reasoning effort (``max`` is flagged yellow), the
+    context depth coloured at ``CONTEXT_WARN_TOKENS`` and
+    ``CONTEXT_HIGH_TOKENS``, and a label for a non-default
+    ``CLAUDE_CONFIG_DIR``. Absent segments are omitted; quota windows are
+    never rendered here.
     """
     if color is None:
         color = not os.environ.get("NO_COLOR")
-    if columns is None:
-        columns = _terminal_columns()
-    scoped = load_scoped_limit(now)
-    pace = None if scoped is None else _scoped_pace(scoped, now)
     model, effort = _model_and_effort(document)
     tokens = _context_tokens(document)
     account = _account_label()
-    # A scoped weekly limit usually resets with the 7d window; print that
-    # shared countdown once, on the scoped segment.
-    shared_reset = (
-        scoped is not None
-        and seven_day is not None
-        and abs(scoped["resets_at"] - seven_day["resets_at"]) <= SAME_RESET_TOLERANCE_SECS
-    )
-    costly_effort = effort in COSTLY_EFFORT_LEVELS
 
-    def compose(shed: frozenset[str]) -> tuple[list[tuple[str, str | None]], str]:
-        weekly_countdown = "weekly_countdown" not in shed
-        segments: list[tuple[str, str | None]] = []
-        if "model" not in shed:
-            segments.append((model, None))
-        # A costly effort stays visible however narrow the terminal is.
-        if effort is not None and ("effort" not in shed or costly_effort):
-            segments.append((effort, "warn" if costly_effort else None))
-        if tokens is not None:
-            label = "" if "context_label" in shed else "ctx "
-            segments.append(
-                (
-                    f"{label}{_context_amount(tokens)}",
-                    _level(tokens, CONTEXT_WARN_TOKENS, CONTEXT_HIGH_TOKENS),
-                )
-            )
-        segments.append(
-            _window_segment(
-                "5h", five_hour, now, countdown="five_hour_countdown" not in shed
-            )
-        )
-        segments.append(
-            _window_segment(
-                "7d", seven_day, now, countdown=weekly_countdown and not shared_reset
-            )
-        )
-        if scoped is not None:
-            segments.append(
-                _window_segment(
-                    scoped["scope"], scoped, now, countdown=weekly_countdown, pace=pace
-                )
-            )
-        if account is not None and "account" not in shed:
-            segments.append((account, None))
-        return segments, " " if "bar_separator" in shed else " | "
-
-    def join(segments: list[tuple[str, str | None]], separator: str, paint: bool) -> str:
-        # Model and effort read as one unit, so only a space ever parts them.
-        pieces = []
-        for index, (text, level) in enumerate(segments):
-            if index:
-                glued = index == 1 and "model" not in shed and segments[1][0] == effort
-                pieces.append(" " if glued else separator)
-            pieces.append(_paint(text, level, paint))
-        return "".join(pieces)
-
-    shed: frozenset[str] = frozenset()
-    segments, separator = compose(shed)
-    if columns is not None:
-        budget = columns - STATUS_LINE_MARGIN_COLUMNS
-        for reduction in WIDTH_REDUCTIONS:
-            if len(join(segments, separator, False)) <= budget:
-                break
-            shed = shed | {reduction}
-            segments, separator = compose(shed)
-    return join(segments, separator, color)
+    # Model and effort read as one unit, so only a space ever parts them.
+    unit = model
+    if effort is not None:
+        level = "warn" if effort in COSTLY_EFFORT_LEVELS else None
+        unit += f" {_paint(effort, level, color)}"
+    pieces = [unit]
+    if tokens is not None:
+        level = _level(tokens, CONTEXT_WARN_TOKENS, CONTEXT_HIGH_TOKENS)
+        pieces.append(_paint(f"ctx {_context_amount(tokens)}", level, color))
+    if account is not None:
+        pieces.append(account)
+    return " | ".join(pieces)
 
 
 def windows_are_current(document: object, now: int) -> bool:
@@ -672,7 +449,7 @@ def main(argv: list[str] | None = None) -> int:
                     )
         if downstream and run_downstream(downstream, stdin_bytes):
             return 0
-        line = render_status_line(document, five_hour, seven_day, now)
+        line = render_status_line(document)
         cache_path = os.environ.get("MODEL_LANES_RENDER_CACHE") if not argv else None
         if cache_path:
             from antigravity_statusline import print_and_cache_render

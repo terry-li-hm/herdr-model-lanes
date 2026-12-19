@@ -1,4 +1,4 @@
-"""Tests for the Claude Code status-line quota collector."""
+"""Tests for the Claude Code status-line quota collector and renderer."""
 
 import hashlib
 import io
@@ -195,9 +195,7 @@ class CollectorMainTests(unittest.TestCase):
         )
 
         self.assertEqual(rc, 0)
-        self.assertIn("Opus 4.5", output)
-        self.assertIn("5h 57.5%", output)
-        self.assertIn("7d 20%", output)
+        self.assertEqual(output.strip(), "Opus 4.5")
         self.assertTrue(self.cache.exists())
         mode = stat.S_IMODE(self.cache.stat().st_mode)
         self.assertEqual(mode, 0o600)
@@ -211,11 +209,12 @@ class CollectorMainTests(unittest.TestCase):
         self.assertEqual(leftovers, [])
 
     def test_save_cache_stores_used_utilization_after_rendering(self) -> None:
+        # Rendering never touches the quota windows; saving is what persists them.
         now = 1788950000
         five_hour = {"utilization": 42.5, "resets_at": now + 3600}
         seven_day = {"utilization": 80, "resets_at": now + 86400}
 
-        collector.render_status_line({}, five_hour, seven_day, now)
+        collector.render_status_line({})
         collector.save_cache(self.cache, now, five_hour, seven_day)
 
         self.assertEqual(
@@ -260,7 +259,7 @@ class CollectorMainTests(unittest.TestCase):
         self.assertNotIn("Traceback", errors)
         self.assertFalse(self.cache.exists())
 
-    def test_absent_rate_limits_renders_na_and_keeps_prior_cache(self) -> None:
+    def test_absent_rate_limits_renders_model_and_keeps_prior_cache(self) -> None:
         rc, _, _ = self._run(
             json.dumps(
                 _payload(five_hour=_live_window(10), seven_day=_live_window(20))
@@ -272,11 +271,11 @@ class CollectorMainTests(unittest.TestCase):
         rc, output, _ = self._run(json.dumps(_payload()).encode())
 
         self.assertEqual(rc, 0)
-        self.assertIn("5h n/a", output)
-        self.assertIn("7d n/a", output)
+        self.assertEqual(output.strip(), "Opus 4.5")
         self.assertEqual(self.cache.read_text(), before)
 
     def test_no_valid_live_window_never_overwrites_prior_cache(self) -> None:
+        # An invalid window renders nothing; there is no "n/a" placeholder.
         rc, _, _ = self._run(
             json.dumps(
                 _payload(five_hour=_live_window(10), seven_day=_live_window(20))
@@ -301,7 +300,7 @@ class CollectorMainTests(unittest.TestCase):
                     json.dumps(_payload(five_hour=bad, seven_day=bad)).encode()
                 )
                 self.assertEqual(rc, 0)
-                self.assertIn("n/a", output)
+                self.assertEqual(output.strip(), "Opus 4.5")
                 self.assertEqual(json.loads(self.cache.read_text()), before)
 
     def test_invalid_five_hour_alone_keeps_valid_seven_day(self) -> None:
@@ -374,7 +373,7 @@ class CollectorMainTests(unittest.TestCase):
         )
 
         self.assertEqual(rc, 0)
-        self.assertIn("7d n/a", output)
+        self.assertEqual(output.strip(), "Opus 4.5")
         self.assertEqual(self.cache.read_text(), before)
 
     def test_cache_write_failure_warns_but_still_renders(self) -> None:
@@ -388,8 +387,7 @@ class CollectorMainTests(unittest.TestCase):
             rc, output, errors = self._run(payload)
 
         self.assertEqual(rc, 0)
-        self.assertIn("5h 90%", output)
-        self.assertIn("7d 80%", output)
+        self.assertEqual(output.strip(), "Opus 4.5")
         self.assertEqual(
             errors.strip(), "claude statusline warning: cannot persist cache"
         )
@@ -447,8 +445,7 @@ class CollectorMainTests(unittest.TestCase):
         rc, output, errors = self._run(json.dumps(idle).encode())
 
         self.assertEqual(rc, 0)
-        self.assertIn("5h 90%", output)
-        self.assertIn("7d 80%", output)
+        self.assertEqual(output.strip(), "Opus 4.5")
         self.assertEqual(errors, "")
         self.assertEqual(self.cache.read_text(), before)
 
@@ -497,7 +494,7 @@ class CollectorMainTests(unittest.TestCase):
         )
         rc, output, _ = self._run(json.dumps(idle).encode())
         self.assertEqual(rc, 0)
-        self.assertIn("7d 80%", output)
+        self.assertEqual(output.strip(), "Opus 4.5")
         self.assertFalse(self.cache.exists())
 
     def test_unusable_transcript_path_counts_as_current(self) -> None:
@@ -508,6 +505,32 @@ class CollectorMainTests(unittest.TestCase):
                     collector.windows_are_current({"transcript_path": transcript}, now)
                 )
         self.assertTrue(collector.windows_are_current([], now))
+
+    def test_live_quota_windows_are_never_rendered(self) -> None:
+        payload = _payload(five_hour=_live_window(10), seven_day=_live_window(20))
+        rc, output, _ = self._run(json.dumps(payload).encode())
+
+        self.assertEqual(rc, 0)
+        self.assertEqual(output.strip(), "Opus 4.5")
+        self.assertNotIn("%", output)
+        self.assertTrue(self.cache.exists())
+
+    def test_narrow_columns_do_not_shed_segments(self) -> None:
+        payload = _payload(
+            effort={"level": "max"},
+            context_window={"total_input_tokens": 250_000},
+        )
+        document = json.dumps(payload).encode()
+        rc, full, _ = self._run(document)
+        with mock.patch.dict(os.environ, {"COLUMNS": "12"}):
+            rc_narrow, narrow, _ = self._run(document)
+        with mock.patch.dict(os.environ, {"COLUMNS": "400"}):
+            rc_wide, wide, _ = self._run(document)
+
+        self.assertEqual((rc, rc_narrow, rc_wide), (0, 0, 0))
+        self.assertEqual(full, "Opus 4.5 max | ctx 250K\n")
+        self.assertEqual(narrow, full)
+        self.assertEqual(wide, full)
 
     def test_arguments_before_separator_are_a_usage_error(self) -> None:
         rc, _, errors = self._run(b"{}", ["--explain"])
@@ -523,11 +546,9 @@ class CollectorMainTests(unittest.TestCase):
         )
 
         self.assertEqual(rc, 0)
-        self.assertIn("Claude", output)
-        self.assertIn("n/a", output)
+        self.assertEqual(output.strip(), "Claude")
 
     def test_downstream_timeout_falls_back_to_rendering(self) -> None:
-
         rc, output, _ = self._run(
             b"{}",
             ["--", sys.executable, "-c", "import time; time.sleep(30)"],
@@ -541,200 +562,8 @@ if __name__ == "__main__":
     unittest.main()
 
 
-class ScopedLimitRenderTests(unittest.TestCase):
-    def test_renders_scoped_limit_from_cache(self) -> None:
-        now = 1788950000
-        with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, "claude-scoped-limit.json").write_text(
-                json.dumps(
-                    {
-                        "scope": "Fable",
-                        "utilization": 76.0,
-                        "resets_at": 1789290000,
-                        "fetched_at": now - 60,
-                    }
-                )
-            )
-            with mock.patch.dict(os.environ, {"HERDR_PLUGIN_STATE_DIR": tmp}):
-                line = collector.render_status_line(
-                    {"model": {"display_name": "Fable 5.1"}},
-                    {"utilization": 12, "resets_at": now + 6000},
-                    {"utilization": 38, "resets_at": now + 340000},
-                    now,
-                )
-        self.assertEqual(
-            line, "Fable 5.1 | 5h 88% 1h40m | 7d 62% | Fable 24% -32 3d22h"
-        )
-
-    def test_stale_or_reset_scoped_cache_is_ignored(self) -> None:
-        now = 1788950000
-        with tempfile.TemporaryDirectory() as tmp:
-            Path(tmp, "claude-scoped-limit.json").write_text(
-                json.dumps(
-                    {
-                        "scope": "Fable",
-                        "utilization": 76.0,
-                        "resets_at": now - 1,
-                        "fetched_at": now - 60,
-                    }
-                )
-            )
-            with mock.patch.dict(os.environ, {"HERDR_PLUGIN_STATE_DIR": tmp}):
-                line = collector.render_status_line({"model": "Fable"}, None, None, now)
-        self.assertEqual(line, "Fable | 5h n/a | 7d n/a")
-
-
-class PaceMarkTests(unittest.TestCase):
-    """The signed pace mark on the model-scoped weekly segment."""
-
-    NOW = 1788950000
-
-    def setUp(self) -> None:
-        self._tmp = tempfile.TemporaryDirectory()
-        self.addCleanup(self._tmp.cleanup)
-        self.state = Path(self._tmp.name)
-        patcher = mock.patch.dict(
-            os.environ, {"HERDR_PLUGIN_STATE_DIR": str(self.state)}
-        )
-        patcher.start()
-        self.addCleanup(patcher.stop)
-
-    def _write_scoped(
-        self, utilization: float, remaining: int, fetched_age: int = 60
-    ) -> None:
-        """Cache a scoped limit read ``remaining`` seconds before its reset
-        and ``fetched_age`` seconds before NOW."""
-        fetched_at = self.NOW - fetched_age
-        (self.state / collector.SCOPED_CACHE_FILENAME).write_text(
-            json.dumps(
-                {
-                    "scope": "Fable",
-                    "utilization": utilization,
-                    "resets_at": fetched_at + remaining,
-                    "fetched_at": fetched_at,
-                }
-            )
-        )
-
-    def _write_raw_scoped(self, cache: dict) -> None:
-        (self.state / collector.SCOPED_CACHE_FILENAME).write_text(json.dumps(cache))
-
-    def _render(self, **kwargs: object) -> str:
-        kwargs.setdefault("color", False)
-        return collector.render_status_line(
-            {"model": "Fable"}, None, None, self.NOW, **kwargs
-        )
-
-    def test_spending_ahead_of_pace_renders_a_negative_token(self) -> None:
-        # 112440 s = 31h14m left in the week, so 81.42% of it had passed:
-        # 9% remaining is ten points less than the week has left.
-        self._write_scoped(91.0, 112440)
-        self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a | Fable 9% -10 1d7h")
-
-    def test_spending_behind_pace_renders_a_positive_token(self) -> None:
-        self._write_scoped(20.0, 112440)
-        self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a | Fable 80% +61 1d7h")
-
-    def test_on_pace_renders_plus_zero(self) -> None:
-        # Half the week gone, half the limit used.
-        self._write_scoped(50.0, collector.WEEK_SECS // 2)
-        self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a | Fable 50% +0 3d11h")
-
-    def test_pace_sign_is_flipped_after_half_up_rounding(self) -> None:
-        # At midweek, round the spending deltas +10.5 and -10.5 before
-        # flipping their signs, so the printed marks are -11 and +10.
-        for utilization, segment in (
-            (60.5, "Fable 39.5% -11"),
-            (39.5, "Fable 60.5% +10"),
-        ):
-            with self.subTest(utilization=utilization):
-                self._write_scoped(utilization, collector.WEEK_SECS // 2)
-                self.assertIn(segment, self._render())
-
-    def test_missing_reset_time_shows_no_scoped_segment_or_pace(self) -> None:
-        caches = [
-            {"scope": "Fable", "utilization": 91.0, "fetched_at": self.NOW - 60},
-            {"scope": "Fable", "utilization": 91.0, "resets_at": self.NOW + 112440},
-            {
-                "scope": "Fable",
-                "utilization": 91.0,
-                "resets_at": self.NOW + 112440,
-                "fetched_at": float("nan"),
-            },
-        ]
-        for cache in caches:
-            with self.subTest(cache=cache):
-                self._write_raw_scoped(cache)
-                self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a")
-
-    def test_stale_reading_keeps_the_segment_but_sheds_the_pace(self) -> None:
-        # Exactly two hours old still counts; anything older does not.
-        self._write_scoped(91.0, 112440, fetched_age=collector.PACE_MAX_AGE_SECS)
-        self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a | Fable 9% -10 1d5h")
-        self._write_scoped(91.0, 112440, fetched_age=collector.PACE_MAX_AGE_SECS + 60)
-        self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a | Fable 9% 1d5h")
-
-    def test_reset_not_bounding_the_readings_week_sheds_the_pace(self) -> None:
-        # A full week remaining is the largest share a reset can bound.
-        self._write_scoped(91.0, collector.WEEK_SECS)
-        self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a | Fable 9% -91 6d23h")
-        self._write_scoped(91.0, collector.WEEK_SECS + 1)
-        self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a | Fable 9% 6d23h")
-
-    def test_day_old_reading_shows_neither_segment_nor_pace(self) -> None:
-        self._write_scoped(
-            91.0, 112440, fetched_age=collector.SCOPED_CACHE_MAX_AGE_SECS + 60
-        )
-        self.assertEqual(self._render(), "Fable | 5h n/a | 7d n/a")
-
-    def test_pace_mark_below_minus_ten_colours_the_segment_at_least_warn(self) -> None:
-        warn, reset = collector.ANSI_WARN, collector.ANSI_RESET
-        # 80% remaining is calm; the pace alone lifts the segment to warn.
-        self._write_scoped(20.0, 600000)
-        self.assertEqual(
-            self._render(color=True),
-            f"Fable | 5h n/a | 7d n/a | {warn}Fable 80% -19 6d22h{reset}",
-        )
-
-    def test_pace_mark_of_minus_ten_does_not_colour_a_calm_segment(self) -> None:
-        self._write_scoped(65.0, 272160)
-        line = self._render(color=True)
-        self.assertEqual(line, "Fable | 5h n/a | 7d n/a | Fable 35% -10 3d3h")
-        self.assertNotIn("\033", line)
-
-    def test_pace_warn_boundary_at_midweek(self) -> None:
-        warn, reset = collector.ANSI_WARN, collector.ANSI_RESET
-        for utilization, segment in (
-            (60.5, f"{warn}Fable 39.5% -11 3d11h{reset}"),
-            (60.0, "Fable 40% -10 3d11h"),
-        ):
-            with self.subTest(utilization=utilization):
-                self._write_scoped(utilization, collector.WEEK_SECS // 2)
-                self.assertEqual(
-                    self._render(color=True), f"Fable | 5h n/a | 7d n/a | {segment}"
-                )
-
-    def test_pace_token_survives_a_44_column_terminal(self) -> None:
-        self._write_scoped(91.0, 112440)
-        line = collector.render_status_line(
-            {
-                "model": {"display_name": "Fable 5.2"},
-                "context_window": {"total_input_tokens": 143_200},
-            },
-            {"utilization": 40, "resets_at": self.NOW + 7080},
-            {"utilization": 27, "resets_at": self.NOW + 176400},
-            self.NOW,
-            color=False,
-            columns=44,
-        )
-        self.assertEqual(line, "143K 5h 60% 7d 73% Fable 9% -10")
-        self.assertLessEqual(len(line), 44 - collector.STATUS_LINE_MARGIN_COLUMNS)
-
-
 class RenderSegmentsTests(unittest.TestCase):
-    """Model, effort, context depth, quota windows and account label."""
-
-    NOW = 1788950000
+    """Model, effort, context depth and the account label."""
 
     def setUp(self) -> None:
         self._tmp = tempfile.TemporaryDirectory()
@@ -759,55 +588,18 @@ class RenderSegmentsTests(unittest.TestCase):
         return document
 
     def _render(self, document: object, **kwargs: object) -> str:
-        five_hour = kwargs.pop(
-            "five_hour", {"utilization": 40, "resets_at": self.NOW + 7080}
-        )
-        seven_day = kwargs.pop(
-            "seven_day", {"utilization": 27, "resets_at": self.NOW + 176400}
-        )
         kwargs.setdefault("color", False)
-        return collector.render_status_line(
-            document, five_hour, seven_day, self.NOW, **kwargs
-        )
-
-    def _write_scoped(self, directory: Path, resets_at: int) -> None:
-        directory.mkdir(parents=True, exist_ok=True)
-        (directory / "claude-scoped-limit.json").write_text(
-            json.dumps(
-                {
-                    "scope": "Fable",
-                    "utilization": 45.0,
-                    "resets_at": resets_at,
-                    "fetched_at": self.NOW - 60,
-                }
-            )
-        )
+        return collector.render_status_line(document, **kwargs)
 
     def test_full_line_for_a_numbered_account_profile(self) -> None:
         config_dir = os.path.join(os.path.expanduser("~"), ".claude-account6")
-        self._write_scoped(
-            self.state / "profiles" / ".claude-account6", self.NOW + 176400
-        )
         with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": config_dir}):
             line = self._render(self._document())
-        self.assertEqual(
-            line,
-            "Fable 5.2 xhigh | ctx 143K | 5h 60% 1h58m | 7d 73% | Fable 55% +26 2d1h | a6",
-        )
+        self.assertEqual(line, "Fable 5.2 xhigh | ctx 143K | a6")
         self.assertTrue(line.isascii())
 
-    def test_seven_day_keeps_countdown_when_scoped_limit_resets_separately(
-        self,
-    ) -> None:
-        self._write_scoped(self.state, self.NOW + 90000)
-        line = self._render(self._document())
-        self.assertEqual(
-            line,
-            "Fable 5.2 xhigh | ctx 143K | 5h 60% 1h58m | 7d 73% 2d1h | Fable 55% +40 1d1h",
-        )
-
     def test_absent_or_invalid_context_and_effort_are_omitted(self) -> None:
-        expected = "Fable 5.2 | 5h 60% 1h58m | 7d 73% 2d1h"
+        expected = "Fable 5.2"
         documents = [
             {"model": {"display_name": "Fable 5.2"}},
             self._document(effort=None, context_window=None),
@@ -839,7 +631,7 @@ class RenderSegmentsTests(unittest.TestCase):
                 line = self._render(
                     self._document(context_window={"total_input_tokens": tokens})
                 )
-                self.assertIn(f"| {expected} |", line)
+                self.assertEqual(line, f"Fable 5.2 xhigh | {expected}")
 
     def test_readings_near_a_limit_are_coloured(self) -> None:
         warn, high, reset = (
@@ -851,40 +643,36 @@ class RenderSegmentsTests(unittest.TestCase):
             self._document(
                 effort={"level": "max"}, context_window={"total_input_tokens": 150_000}
             ),
-            five_hour={"utilization": 90, "resets_at": self.NOW + 60},
-            seven_day={"utilization": 70, "resets_at": self.NOW + 3600},
             color=True,
         )
-        self.assertEqual(
-            line,
-            f"Fable 5.2 {warn}max{reset} | {warn}ctx 150K{reset}"
-            f" | {high}5h 10% 1m{reset} | {warn}7d 30% 1h00m{reset}",
-        )
+        self.assertEqual(line, f"Fable 5.2 {warn}max{reset} | {warn}ctx 150K{reset}")
         deep = self._render(
             self._document(context_window={"total_input_tokens": 200_000}), color=True
         )
         self.assertIn(f"{high}ctx 200K{reset}", deep)
 
-    def test_quota_colour_boundaries_at_30_and_10_percent_remaining(self) -> None:
+    def test_context_colour_boundaries_are_absolute_token_counts(self) -> None:
         warn, high, reset = (
             collector.ANSI_WARN,
             collector.ANSI_HIGH,
             collector.ANSI_RESET,
         )
-        for utilization, segment in (
-            (69, "5h 31% 1m"),
-            (70, f"{warn}5h 30% 1m{reset}"),
-            (89, f"{warn}5h 11% 1m{reset}"),
-            (90, f"{high}5h 10% 1m{reset}"),
+        for tokens, expected in (
+            (149_400, "ctx 149K"),
+            (150_000, f"{warn}ctx 150K{reset}"),
+            (199_400, f"{warn}ctx 199K{reset}"),
+            (200_000, f"{high}ctx 200K{reset}"),
         ):
-            with self.subTest(utilization=utilization):
+            with self.subTest(tokens=tokens):
                 line = self._render(
-                    {"model": "Fable"},
-                    five_hour={"utilization": utilization, "resets_at": self.NOW + 60},
-                    seven_day=None,
+                    self._document(context_window={"total_input_tokens": tokens}),
                     color=True,
                 )
-                self.assertEqual(line, f"Fable | {segment} | 7d n/a")
+                self.assertEqual(line, f"Fable 5.2 xhigh | {expected}")
+
+    def test_plain_effort_is_not_coloured(self) -> None:
+        line = self._render(self._document(), color=True)
+        self.assertEqual(line, "Fable 5.2 xhigh | ctx 143K")
 
     def test_calm_readings_carry_no_escape_codes_even_with_colour_on(self) -> None:
         self.assertNotIn("\033", self._render(self._document(), color=True))
@@ -901,68 +689,17 @@ class RenderSegmentsTests(unittest.TestCase):
         self.assertNotIn("\033", plain)
         self.assertIn(f"{collector.ANSI_HIGH}ctx 250K", coloured)
 
-    def _render_at(self, columns: int | None, **kwargs: object) -> str:
+    def test_narrow_terminal_width_keeps_every_segment(self) -> None:
         config_dir = os.path.join(os.path.expanduser("~"), ".claude-account6")
-        self._write_scoped(
-            self.state / "profiles" / ".claude-account6", self.NOW + 176400
-        )
-        with mock.patch.dict(os.environ, {"CLAUDE_CONFIG_DIR": config_dir}):
-            return self._render(
-                kwargs.pop("document", self._document()), columns=columns, **kwargs
-            )
-
-    def test_detail_is_shed_in_order_as_the_terminal_narrows(self) -> None:
-        # Usable width is columns minus the four-column margin.
-        cases = {
-            None: "Fable 5.2 xhigh | ctx 143K | 5h 60% 1h58m | 7d 73% | Fable 55% +26 2d1h | a6",
-            76: "Fable 5.2 xhigh | ctx 143K | 5h 60% 1h58m | 7d 73% | Fable 55% +26 2d1h",
-            75: "Fable 5.2 xhigh | ctx 143K | 5h 60% 1h58m | 7d 73% | Fable 55% +26 2d1h",
-            70: "Fable 5.2 xhigh | ctx 143K | 5h 60% 1h58m | 7d 73% | Fable 55% +26",
-            65: "Fable 5.2 xhigh | 143K | 5h 60% | 7d 73% | Fable 55% +26",
-            61: "Fable 5.2 xhigh | 143K | 5h 60% | 7d 73% | Fable 55% +26",
-            55: "Fable 5.2 xhigh 143K 5h 60% 7d 73% Fable 55% +26",
-            47: "Fable 5.2 143K 5h 60% 7d 73% Fable 55% +26",
-            41: "143K 5h 60% 7d 73% Fable 55% +26",
-            12: "143K 5h 60% 7d 73% Fable 55% +26",
-        }
-        for columns, expected in cases.items():
-            with self.subTest(columns=columns):
-                line = self._render_at(columns)
-                self.assertEqual(line, expected)
-                if columns is not None and columns >= 32:
-                    self.assertLessEqual(
-                        len(line), columns - collector.STATUS_LINE_MARGIN_COLUMNS
-                    )
-
-    def test_colour_codes_do_not_count_towards_the_width(self) -> None:
-        document = self._document(context_window={"total_input_tokens": 212_000})
-        plain = self._render_at(76, document=document)
-        coloured = self._render_at(76, document=document, color=True)
-        self.assertEqual(
-            plain,
-            "Fable 5.2 xhigh | ctx 212K | 5h 60% 1h58m | 7d 73% | Fable 55% +26 2d1h",
-        )
-        self.assertEqual(
-            coloured.replace(collector.ANSI_HIGH, "").replace(collector.ANSI_RESET, ""),
-            plain,
-        )
-
-    def test_costly_effort_survives_the_narrowest_terminal(self) -> None:
-        line = self._render_at(20, document=self._document(effort={"level": "max"}))
-        self.assertEqual(line, "max 143K 5h 60% 7d 73% Fable 55% +26")
-
-    def test_columns_come_from_the_environment_and_bad_values_are_ignored(self) -> None:
-        full = self._render_at(None)
-        for raw, expected in {
-            "61": "Fable 5.2 xhigh | 143K | 5h 60% | 7d 73% | Fable 55% +26",
-            "": full,
-            "0": full,
-            "-5": full,
-            "wide": full,
-            "99999": full,
-        }.items():
-            with self.subTest(raw=raw), mock.patch.dict(os.environ, {"COLUMNS": raw}):
-                self.assertEqual(self._render_at(None), expected)
+        expected = "Fable 5.2 xhigh | ctx 143K | a6"
+        for raw in ("", "0", "12", "wide", "99999"):
+            with (
+                self.subTest(columns=raw),
+                mock.patch.dict(
+                    os.environ, {"CLAUDE_CONFIG_DIR": config_dir, "COLUMNS": raw}
+                ),
+            ):
+                self.assertEqual(self._render(self._document()), expected)
 
     def test_account_label_only_for_a_non_default_profile(self) -> None:
         home = os.path.expanduser("~")
@@ -979,7 +716,7 @@ class RenderSegmentsTests(unittest.TestCase):
             with self.subTest(config_dir=config_dir):
                 self.assertEqual(collector._account_label(config_dir), expected)
 
-    def test_main_prints_context_and_effort_from_stdin(self) -> None:
+    def test_main_prints_context_and_effort_and_hides_quota(self) -> None:
         payload = _payload(
             five_hour=_live_window(10),
             seven_day=_live_window(20),
@@ -993,7 +730,7 @@ class RenderSegmentsTests(unittest.TestCase):
             rc = collector.main([])
             output = stdio.stdout_text
         self.assertEqual(rc, 0)
-        self.assertTrue(output.startswith("Opus 4.5 high | ctx 61K | 5h 90% "))
+        self.assertEqual(output, "Opus 4.5 high | ctx 61K\n")
         cache = json.loads((self.state / "claude-statusline.json").read_text())
         self.assertEqual(sorted(cache), ["captured_at", "five_hour", "seven_day"])
 
@@ -1115,19 +852,3 @@ class ProfileScopedCacheTests(unittest.TestCase):
             self.assertEqual(cached["five_hour"]["utilization"], 10)
             self.assertEqual(cached["seven_day"]["utilization"], 20)
         self.assertEqual(stat.S_IMODE(profile_cache.stat().st_mode), 0o600)
-
-        scoped_limit = profile_cache.with_name("claude-scoped-limit.json")
-        now = int(time.time())
-        scoped_limit.write_text(
-            json.dumps(
-                {
-                    "scope": "Fable",
-                    "utilization": 5.0,
-                    "resets_at": now + 3600,
-                    "fetched_at": now - 60,
-                }
-            )
-        )
-        with mock.patch.dict(os.environ, env):
-            loaded = collector.load_scoped_limit(now)
-        self.assertEqual(loaded["scope"], "Fable")

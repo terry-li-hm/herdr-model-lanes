@@ -2,33 +2,21 @@
 
 The Antigravity CLI (``agy``) invokes the configured ``statusLine`` command
 and pipes one JSON document over stdin. This renderer reads at most 1 MiB
-of status-line JSON and normalizes its ``quota`` buckets only for local
-display. It never writes ``antigravity-quota.json`` or accesses transcript
-files. The wrapper can cache the rendered line per agent process under
-``render-cache``.
+of status-line JSON and never writes ``antigravity-quota.json`` or accesses
+transcript files. The wrapper can cache the rendered line per agent process
+under ``render-cache``.
 
-The rendered line reads, left to right: model and reasoning effort, context
-depth in tokens, quota remaining for the active pool's 5h and weekly
-windows, a remaining-quota summary of the other pool, and active
-task/subagent counts. The active pool follows the model: a Claude or GPT
-model reads the ``3p`` buckets with a Gemini summary; anything else reads
-the Gemini buckets with a ``3p`` summary. Common display names are shortened
-to their codename, and a trailing effort suffix never appears twice. Segments
-whose source is absent are omitted or render ``n/a``, so the least important
-ones sit on the right where a narrow terminal truncates first. Readings near
-a limit are coloured unless ``NO_COLOR`` is set.
+The rendered line shows only session-local state, left to right: model and
+reasoning effort, context depth in tokens, and active task/subagent counts.
+Common display names are shortened to their codename, and a trailing effort
+suffix never appears twice. Segments whose source is absent are omitted.
+Quota buckets are never rendered; a Claude or GPT model only switches the
+context colour thresholds to the third-party pool's. A costly effort and a
+deep context are coloured unless ``NO_COLOR`` is set. The line does not
+adapt to the terminal width.
 
-The width comes from the payload's ``terminal_width`` (the CLI knows its
-real width) with the ``COLUMNS`` environment variable as a fallback; the
-usable width is the terminal width minus four columns. When the full line
-would not fit, detail is shed in a fixed order until it does: the other
-pool's summary, the weekly countdown, the ``ctx`` label, the 5h countdown,
-the bar separators, the effort and finally the model name. The context
-depth, the active pool's percentages and the task and subagent counts are
-never shed, so a phone-width pane still shows them.
-
-When arguments follow ``--``, the original stdin bytes are forwarded to
-that exact argv without a shell and with a short timeout; on success the
+When arguments follow ``--``, the original stdin bytes are forwarded to that
+exact argv without a shell and with a short timeout; on success the
 downstream command's stdout is passed through unchanged. Rendering happens
 only when no downstream ran or the downstream failed.
 """
@@ -45,21 +33,10 @@ import subprocess
 import sys
 import tempfile
 import time
-from datetime import UTC, datetime
 from pathlib import Path
 
-GEMINI_FIVE_HOUR_ID = "gemini-5h"
-GEMINI_WEEKLY_ID = "gemini-weekly"
-THIRD_PARTY_FIVE_HOUR_ID = "3p-5h"
-THIRD_PARTY_WEEKLY_ID = "3p-weekly"
-_UNSET_RESET = "1970-01-01T00:00:00Z"
-FIVE_HOUR_WINDOW_SECONDS = 5 * 3600
-WEEKLY_WINDOW_SECONDS = 7 * 86400
 MAX_INPUT_BYTES = 1 << 20
 DOWNSTREAM_TIMEOUT_SECS = 1
-MAX_RESET_AHEAD_SECS = 365 * 24 * 60 * 60
-# A reset timestamp a little in the past is clock skew, not a stale window.
-RESET_SKEW_SECS = 60
 # Context depth is coloured against absolute token counts, because the cost
 # of a deep session follows tokens re-read per call, not the share of the
 # window. Gemini sessions compact silently near 512K and carry a 400K
@@ -68,31 +45,15 @@ CONTEXT_WARN_TOKENS = 200_000
 CONTEXT_HIGH_TOKENS = 300_000
 GEMINI_CONTEXT_WARN_TOKENS = 350_000
 GEMINI_CONTEXT_HIGH_TOKENS = 400_000
-QUOTA_WARN_PERCENT = 70
-QUOTA_HIGH_PERCENT = 90
 # Efforts that drain a subscription quickly enough to deserve a visible
-# flag, kept however narrow the terminal is.
+# flag.
 COSTLY_EFFORT_LEVELS = frozenset({"xhigh", "max"})
 EFFORT_TOKENS = frozenset({"low", "medium", "high", "xhigh", "max"})
 DEFAULT_MODEL = "Gemini"
-# The CLI indents the line by two columns and truncates two short of the
-# right edge, so the usable width is terminal_width minus this margin.
-STATUS_LINE_MARGIN_COLUMNS = 4
-MIN_PLAUSIBLE_COLUMNS = 10
-MAX_PLAUSIBLE_COLUMNS = 2000
-# Detail shed, in order, when the line is wider than the terminal.
-WIDTH_REDUCTIONS = (
-    "secondary_pool",
-    "weekly_countdown",
-    "context_label",
-    "five_hour_countdown",
-    "bar_separator",
-    "effort",
-    "model",
-)
 # Long codenames shortened to their common form in the status line.
 CODENAME_ABBREVIATIONS = {"Hydrogen": "Hydro"}
-# Third-party model markers that switch the primary pool away from Gemini.
+# Third-party model markers that switch the context thresholds away from
+# Gemini's.
 THIRD_PARTY_MARKERS = ("claude", "gpt")
 ANSI_WARN = "\033[33m"
 ANSI_HIGH = "\033[31m"
@@ -110,96 +71,6 @@ def _is_finite_number(value: object) -> bool:
         and not isinstance(value, bool)
         and math.isfinite(value)
     )
-
-
-def _window_seconds_for(bucket_id: str) -> int:
-    """Window length from the bucket id, defaulting to the weekly window."""
-    if "5h" in bucket_id.lower():
-        return FIVE_HOUR_WINDOW_SECONDS
-    return WEEKLY_WINDOW_SECONDS
-
-
-def _resets_at(bucket: dict, now: int) -> int | None:
-    """Reset epoch from ``reset_time``, else ``now + reset_in_seconds``."""
-    reset_time = bucket.get("reset_time")
-    if reset_time is not None:
-        if not isinstance(reset_time, str) or not reset_time:
-            return None
-        try:
-            parsed = datetime.fromisoformat(reset_time)
-        except ValueError:
-            return None
-        if parsed.tzinfo is None:
-            parsed = parsed.replace(tzinfo=UTC)
-        return int(parsed.timestamp())
-    reset_in = bucket.get("reset_in_seconds")
-    if not _is_finite_number(reset_in):
-        return None
-    return now + round(reset_in)
-
-
-def _normalize_bucket(bucket_id: str, value: object, now: int) -> dict | None:
-    """Return one normalized bucket window, or None when absent or invalid.
-
-    The CLI reports ``remaining_fraction``; it is rounded to the
-    ``used_percent``/``remaining_percent`` pair. NaN and infinity are
-    rejected because ``json.loads`` accepts them, and resets beyond a little
-    skew in the past or more than a year ahead are rejected as implausible.
-    """
-    if not isinstance(value, dict):
-        return None
-    fraction = value.get("remaining_fraction")
-    if not _is_finite_number(fraction) or not 0 <= fraction <= 1:
-        return None
-    if fraction == 1 and value.get("reset_time") == _UNSET_RESET:
-        # Like the native usage CLI, treat epoch zero as a clock not yet started.
-        resets_at = None
-    else:
-        resets_at = _resets_at(value, now)
-        if (
-            resets_at is None
-            or resets_at <= 0
-            or not now - RESET_SKEW_SECS <= resets_at <= now + MAX_RESET_AHEAD_SECS
-        ):
-            return None
-    remaining_percent = round(100 * fraction)
-    return {
-        "remaining_fraction": fraction,
-        "used_percent": 100 - remaining_percent,
-        "remaining_percent": remaining_percent,
-        "resets_at": resets_at,
-        "window_seconds": _window_seconds_for(bucket_id),
-    }
-
-
-def parse_quota_document(document: object, now: int) -> dict[str, dict]:
-    """Return the valid normalized ``quota`` windows keyed by bucket id."""
-    if not isinstance(document, dict):
-        raise StatuslineError("status-line payload is not an object")
-    quota = document.get("quota")
-    if not isinstance(quota, dict):
-        return {}
-    windows: dict[str, dict] = {}
-    for bucket_id, value in quota.items():
-        if not isinstance(bucket_id, str) or not bucket_id:
-            continue
-        window = _normalize_bucket(bucket_id, value, now)
-        if window is not None:
-            windows[bucket_id] = window
-    return windows
-
-
-def _countdown(resets_at: int, now: int) -> str:
-    seconds = max(resets_at - now, 0)
-    if seconds < 60:
-        return f"{seconds}s"
-    minutes = seconds // 60
-    if minutes < 60:
-        return f"{minutes}m"
-    hours = minutes // 60
-    if hours < 24:
-        return f"{hours}h{minutes % 60:02d}m"
-    return f"{hours // 24}d{hours % 24}h"
 
 
 def _paint(text: str, level: str | None, color: bool) -> str:
@@ -348,165 +219,42 @@ def _activity(document: object) -> str | None:
     return " ".join(parts) if parts else None
 
 
-def _secondary_segment(
-    windows: dict[str, dict], *, gemini_primary: bool
-) -> tuple[str, str | None] | None:
-    """One-number summary of the pool the model is not drawing from.
+def render_status_line(document: object, *, color: bool | None = None) -> str:
+    """Render model, effort, context depth and activity counts.
 
-    A Gemini model summarises the third-party weekly bucket only once it
-    shows use; a third-party model always summarises the Gemini weekly
-    bucket when the CLI reports one.
-    """
-    if gemini_primary:
-        window = windows.get(THIRD_PARTY_WEEKLY_ID)
-        if window is None or window["used_percent"] <= 0:
-            return None
-        label = "3p"
-    else:
-        window = windows.get(GEMINI_WEEKLY_ID)
-        if window is None:
-            return None
-        label = "G"
-    used = window["used_percent"]
-    remaining = window["remaining_percent"]
-    return f"{label} {remaining}%", _level(used, QUOTA_WARN_PERCENT, QUOTA_HIGH_PERCENT)
-
-
-def _window_segment(
-    label: str, window: dict | None, now: int, *, countdown: bool = True
-) -> tuple[str, str | None]:
-    """One quota window's remaining percentage as (text, colour level)."""
-    if window is None:
-        return f"{label} n/a", None
-    text = f"{label} {window['remaining_percent']}%"
-    if countdown and window["resets_at"] is not None:
-        text += f" ({_countdown(window['resets_at'], now)})"
-    return text, _level(window["used_percent"], QUOTA_WARN_PERCENT, QUOTA_HIGH_PERCENT)
-
-
-def _columns_from_env() -> int | None:
-    """Terminal width from ``COLUMNS``."""
-    raw = os.environ.get("COLUMNS", "")
-    if not raw.isascii() or not raw.isdigit():
-        return None
-    columns = int(raw)
-    if not MIN_PLAUSIBLE_COLUMNS <= columns <= MAX_PLAUSIBLE_COLUMNS:
-        return None
-    return columns
-
-
-def _terminal_columns(document: object) -> int | None:
-    """Terminal width from the payload's ``terminal_width``, else ``COLUMNS``."""
-    if isinstance(document, dict):
-        width = document.get("terminal_width")
-        if (
-            isinstance(width, int)
-            and not isinstance(width, bool)
-            and MIN_PLAUSIBLE_COLUMNS <= width <= MAX_PLAUSIBLE_COLUMNS
-        ):
-            return width
-    return _columns_from_env()
-
-
-def render_status_line(
-    document: object,
-    windows: dict[str, dict],
-    now: int,
-    *,
-    color: bool | None = None,
-    columns: int | None = None,
-) -> str:
-    """Render model, effort, context depth, quota pools and activity.
-
-    ``color`` defaults to on unless the ``NO_COLOR`` environment variable
-    is set to a non-empty value. ``columns`` defaults to the payload's
-    ``terminal_width`` and then the ``COLUMNS`` environment variable; when
-    the line is wider than the terminal, detail is shed in
-    ``WIDTH_REDUCTIONS`` order until it fits or nothing is left to shed.
-    With no known width the full line is printed.
+    ``color`` defaults to on unless the ``NO_COLOR`` environment variable is
+    set to a non-empty value. Only session-local state is shown: the
+    shortened model label and effort (``xhigh`` and ``max`` are flagged
+    yellow), the context depth coloured at the Gemini thresholds or, for a
+    Claude/GPT model, the third-party ones, and the task and running
+    subagent counts. Absent segments are omitted; quota buckets are never
+    rendered here.
     """
     if color is None:
         color = not os.environ.get("NO_COLOR")
-    if columns is None:
-        columns = _terminal_columns(document)
     model, effort, third_party = _model_and_effort(document)
     tokens = _context_tokens(document)
     activity = _activity(document)
-    secondary = _secondary_segment(windows, gemini_primary=not third_party)
     if third_party:
-        five_id, weekly_id = THIRD_PARTY_FIVE_HOUR_ID, THIRD_PARTY_WEEKLY_ID
-        five_label, weekly_label = "3p5h", "3p7d"
         context_warn, context_high = CONTEXT_WARN_TOKENS, CONTEXT_HIGH_TOKENS
     else:
-        five_id, weekly_id = GEMINI_FIVE_HOUR_ID, GEMINI_WEEKLY_ID
-        five_label, weekly_label = "5h", "7d"
         context_warn, context_high = (
             GEMINI_CONTEXT_WARN_TOKENS,
             GEMINI_CONTEXT_HIGH_TOKENS,
         )
-    five_window = windows.get(five_id)
-    weekly_window = windows.get(weekly_id)
-    costly_effort = effort in COSTLY_EFFORT_LEVELS
 
-    def compose(shed: frozenset[str]) -> tuple[list[tuple[str, str | None]], str]:
-        segments: list[tuple[str, str | None]] = []
-        if "model" not in shed:
-            segments.append((model, None))
-        # A costly effort stays visible however narrow the terminal is.
-        if effort is not None and ("effort" not in shed or costly_effort):
-            segments.append((effort, "warn" if costly_effort else None))
-        if tokens is not None:
-            label = "" if "context_label" in shed else "ctx "
-            segments.append(
-                (
-                    f"{label}{_context_amount(tokens)}",
-                    _level(tokens, context_warn, context_high),
-                )
-            )
-        segments.append(
-            _window_segment(
-                five_label,
-                five_window,
-                now,
-                countdown="five_hour_countdown" not in shed,
-            )
-        )
-        segments.append(
-            _window_segment(
-                weekly_label,
-                weekly_window,
-                now,
-                countdown="weekly_countdown" not in shed,
-            )
-        )
-        if secondary is not None and "secondary_pool" not in shed:
-            segments.append(secondary)
-        if activity is not None:
-            segments.append((activity, None))
-        return segments, " " if "bar_separator" in shed else " | "
-
-    def join(
-        segments: list[tuple[str, str | None]], separator: str, paint: bool
-    ) -> str:
-        # Model and effort read as one unit, so only a space ever parts them.
-        pieces = []
-        for index, (text, level) in enumerate(segments):
-            if index:
-                glued = index == 1 and "model" not in shed and segments[1][0] == effort
-                pieces.append(" " if glued else separator)
-            pieces.append(_paint(text, level, paint))
-        return "".join(pieces)
-
-    shed: frozenset[str] = frozenset()
-    segments, separator = compose(shed)
-    if columns is not None:
-        budget = columns - STATUS_LINE_MARGIN_COLUMNS
-        for reduction in WIDTH_REDUCTIONS:
-            if len(join(segments, separator, False)) <= budget:
-                break
-            shed = shed | {reduction}
-            segments, separator = compose(shed)
-    return join(segments, separator, color)
+    # Model and effort read as one unit, so only a space ever parts them.
+    unit = model
+    if effort is not None:
+        level = "warn" if effort in COSTLY_EFFORT_LEVELS else None
+        unit += f" {_paint(effort, level, color)}"
+    pieces = [unit]
+    if tokens is not None:
+        level = _level(tokens, context_warn, context_high)
+        pieces.append(_paint(f"ctx {_context_amount(tokens)}", level, color))
+    if activity is not None:
+        pieces.append(activity)
+    return " | ".join(pieces)
 
 
 def _prune_render_cache(directory: Path, now: int) -> None:
@@ -616,15 +364,15 @@ def main(argv: list[str] | None = None) -> int:
     downstream = argv[separator + 1 :]
     try:
         stdin_bytes = read_stdin_bounded(sys.stdin.buffer)
-        now = int(time.time())
         try:
             document = json.loads(stdin_bytes.decode("utf-8"))
         except (ValueError, UnicodeDecodeError) as exc:
             raise StatuslineError("status-line input is not valid JSON") from exc
-        windows = parse_quota_document(document, now)
+        if not isinstance(document, dict):
+            raise StatuslineError("status-line payload is not an object")
         if downstream and run_downstream(downstream, stdin_bytes):
             return 0
-        line = render_status_line(document, windows, now)
+        line = render_status_line(document)
         cache_path = os.environ.get("MODEL_LANES_RENDER_CACHE") if not argv else None
         if cache_path:
             print_and_cache_render(line, cache_path)
