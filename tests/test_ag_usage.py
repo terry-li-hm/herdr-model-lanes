@@ -385,10 +385,10 @@ class UsageCommandTests(HermeticUsageTests):
         code, planned = self.run_usage(["--plan"])
         self.assertEqual(code, 0)
         self.assertIn(
-            "Antigravity Gemini (Ag) 89% · 1d0h · 5h 13%! (3h) [surplus]", planned
+            "Antigravity Gemini (Ag) 89% · 1d0h · 5h 13% (3h) [surplus]", planned
         )
         self.assertIn(
-            "Antigravity Claude (AgC) 78% · 1d12h · 5h 7%! (2h) [surplus]", planned
+            "Antigravity Claude (AgC) 78% · 1d12h · 5h 7% (2h) [surplus]", planned
         )
 
         code, planned_json = self.run_usage(["--plan", "--json"])
@@ -822,7 +822,7 @@ class UsageCommandTests(HermeticUsageTests):
                 window(81, 19, 4 * 86_400),
                 "conserve",
             ),
-            ("rounded 7% straddles 6.98% floor", window(93, 7, 60_320), "conserve"),
+            ("7% clears 6.98% floor", window(93, 7, 60_320), "on_pace"),
             ("8% clears 6.98% floor", window(92, 8, 60_320), "on_pace"),
             ("11% above tapered floor at 24h", window(89, 11, 24 * 3_600), "on_pace"),
             ("10% at tapered floor at 24h", window(90, 10, 24 * 3_600), "conserve"),
@@ -970,6 +970,38 @@ class UsageCommandTests(HermeticUsageTests):
             "do not create work for quota alone",
         )
 
+    def test_plan_marks_follow_time_to_reset_and_the_limiting_window(self):
+        self.stub_refresh(
+            "codex", quota.CodexUsage(window(90, 10, 63 * 3600), NOW, "pro")
+        )
+        for seconds, session_left, expected in (
+            (60_312, 80, "7% · 16h [on_pace]"),
+            (17 * 3600, 80, "7%! · 17h [conserve]"),
+            (60_312, 5, "7% · 16h · 5h 5%! (1h) [conserve]"),
+            (60_312, 0, "7% · 16h · 5h 0%!! (1h) [conserve]"),
+        ):
+            with self.subTest(seconds=seconds, session_left=session_left):
+                weekly = window(93, 7, seconds)
+                session = window(100 - session_left, session_left, 3600, 18_000)
+                self.stub_refresh(
+                    "antigravity",
+                    quota.AntigravityUsage(
+                        weekly, NOW, gemini_weekly=weekly, gemini_session=session
+                    ),
+                )
+                _, report = self.run_usage(["--plan"])
+                self.assertIn(
+                    "Antigravity Gemini (Ag) " + expected, report.splitlines()
+                )
+                self.assertIn(
+                    "Codex weekly (Cx) 10%! · 2d15h [conserve]", report.splitlines()
+                )
+                _, encoded = self.run_usage(["--plan", "--json"])
+                row = json.loads(encoded)["providers"]["antigravity"]
+                self.assertIn(f"[{row['state']}]", expected)
+        _, raw = self.run_usage(["--providers", "antigravity"])
+        self.assertIn("7%!!", raw)  # unplanned gauge retains its fixed thresholds
+
     def test_planned_claude_weekly_surplus_at_nine_percent(self) -> None:
         reset_delta = 2 * 3_600 + 60
         claude = quota.ClaudeUsage(window(91, 9, reset_delta), None, None, NOW)
@@ -978,7 +1010,7 @@ class UsageCommandTests(HermeticUsageTests):
         code, plain = self.run_usage(["--plan"])
 
         self.assertEqual(code, 0)
-        self.assertIn("Claude weekly (Cl) 9%!! · 2h [surplus]", plain.splitlines())
+        self.assertIn("Claude weekly (Cl) 9% · 2h [surplus]", plain.splitlines())
 
         code, encoded = self.run_usage(["--json", "--plan"])
 

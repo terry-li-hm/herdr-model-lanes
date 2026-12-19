@@ -313,9 +313,15 @@ holds at 20% outside the final 48 hours before reset and tapers linearly down to
 a 3% minimum safety floor inside the final 48 hours (rejecting 0% remaining and
 failing closed to 20% on missing or stale reset times).
 
-For both Antigravity Gemini profiles, the lower edge of the rounded weekly
-reading must clear the floor. A displayed 7% may be as low as 6.5%. A weekly
-balance within reserve or a live five-hour balance at or below 5% gives
+In the plan, a low balance gets `!` only when conserving, and `!!` marks
+an empty window. A five-hour warning appears beside that window at 5% or
+less. The raw gauge and compact sidebar keep their fixed percentage marks.
+
+For both Antigravity Gemini profiles, compare the displayed weekly balance
+with the reserve at the actual time left. At 16 hours 45 minutes to reset,
+7% clears the 6.98% reserve. This is a planning estimate, not a guarantee
+of capacity. A weekly balance within reserve or a live five-hour balance
+at or below 5% gives
 `conserve` even near reset. Pro without a five-hour reading is `unknown` unless
 its weekly reserve already requires conservation. Otherwise Gemini is
 `on_pace` or `surplus`.

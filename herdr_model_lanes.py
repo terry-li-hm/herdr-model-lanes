@@ -174,6 +174,7 @@ SURPLUS_HEALTH = 2.0
 SURPLUS_RESET_WINDOW_SECS = 48 * 3_600
 PLANNING_HEALTH_FLOOR = 0.95
 ANTIGRAVITY_WEEKLY_RESERVE_FLOOR = 20
+ANTIGRAVITY_SESSION_FLOOR = 5
 WEEKLY_SAFETY_FLOOR = 3.0
 
 
@@ -816,12 +817,21 @@ def _warning(remaining: int) -> str:
     return ""
 
 
-def _format_window(label: str, window: QuotaWindow, now: int, stale: bool) -> str:
+def _format_window(
+    label: str,
+    window: QuotaWindow,
+    now: int,
+    stale: bool,
+    *,
+    warning: str | None = None,
+) -> str:
     remaining = max(0, min(100, window.remaining_percent))
     marker = "~" if stale else ""
     reset = _countdown(window.resets_at, now)
     suffix = f" · {reset}" if reset else ""
-    return f"{label} {remaining}%{_warning(remaining)}{marker}{suffix}"
+    if warning is None:
+        warning = _warning(remaining)
+    return f"{label} {remaining}%{warning}{marker}{suffix}"
 
 
 def _format_constraint(label: str, window: QuotaWindow, now: int) -> str:
@@ -3817,12 +3827,14 @@ def usage_plan_state(row: UsageRow, now: int) -> str:
         floor = effective_weekly_floor(
             ANTIGRAVITY_WEEKLY_RESERVE_FLOOR, window.resets_at, now
         )
-        # Both native and local meters round to the nearest whole percent.
-        # Require the lower edge of that interval to clear the reserve.
-        if window.remaining_percent - 0.5 <= floor:
+        # Plan against the displayed balance; launchers recheck live quota.
+        if window.remaining_percent <= floor:
             return "conserve"
         session = _live_usage_session(row, now)
-        if session is not None and session.remaining_percent <= 5:
+        if (
+            session is not None
+            and session.remaining_percent <= ANTIGRAVITY_SESSION_FLOOR
+        ):
             return "conserve"
         if session is None and row.name == "antigravity_pro":
             return "unknown"
@@ -3900,6 +3912,18 @@ def _live_usage_session(row: UsageRow, now: int) -> QuotaWindow | None:
     if session is not None and (session.resets_at is None or session.resets_at > now):
         return session
     return None
+
+
+def _plan_warning(row: UsageRow, state: str, now: int) -> str:
+    """Mark the limiting window, not a healthy balance near its reset."""
+    if row.window is None or state != "conserve":
+        return ""
+    if row.window.remaining_percent <= 0:
+        return "!!"
+    session = _live_usage_session(row, now)
+    if session is not None and session.remaining_percent <= ANTIGRAVITY_SESSION_FLOOR:
+        return ""  # The five-hour warning appears beside its own balance.
+    return "!" if row.window.remaining_percent <= 20 else ""
 
 
 def usage_command(argv: list[str], now: int | None = None) -> int:
@@ -4008,7 +4032,15 @@ def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
             if row.credit_pool is not None:
                 line = _format_credit_pool(row.credit_pool, now)
             elif row.window is not None:
-                line = _format_window(row.label, row.window, now, row.stale)
+                line = _format_window(
+                    row.label,
+                    row.window,
+                    now,
+                    row.stale,
+                    warning=_plan_warning(row, state, now)
+                    if state is not None
+                    else None,
+                )
             elif state is not None:
                 line = f"{row.label} n/a"
             else:
@@ -4026,7 +4058,11 @@ def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
                     and not row.stale
                     and session.remaining_percent < 20
                 ):
-                    line += f" · 5h {session.remaining_percent}%!"
+                    remaining = session.remaining_percent
+                    warning = ""
+                    if remaining <= ANTIGRAVITY_SESSION_FLOOR:
+                        warning = "!!" if remaining == 0 else "!"
+                    line += f" · 5h {remaining}%{warning}"
                     if session.resets_at is not None:
                         line += f" ({_countdown(session.resets_at, now)})"
                 line += f" [{state}]"
