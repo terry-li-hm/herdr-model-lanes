@@ -1282,6 +1282,8 @@ class ConcurrentUsageRefreshTests(unittest.TestCase):
                 state_dir / quota.CLAUDE_CACHE_FILENAME, cached_claude
             )
             with (
+                # Keep local quota policy out of this synthetic refresh scenario.
+                mock.patch.object(Path, "home", return_value=state_dir),
                 mock.patch.object(quota.glm_usage, "key_available", return_value=True),
                 mock.patch.object(
                     quota, "query_codex", side_effect=query_codex_concurrent
