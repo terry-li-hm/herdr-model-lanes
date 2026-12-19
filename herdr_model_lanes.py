@@ -20,6 +20,7 @@ _USAGE_PROVIDER_KEYS = (
     "glm",
     "antigravity",
     "antigravity_claude",
+    "antigravity_pro",
     "kimi",
     "cursor",
 )
@@ -155,6 +156,8 @@ CLAUDE_PACE_SCOPE = "Fable"
 GROK_CACHE_FILENAME = "grok-quota.json"
 GLM_CACHE_FILENAME = "glm-quota.json"
 ANTIGRAVITY_CACHE_FILENAME = "antigravity-quota.json"
+ANTIGRAVITY_PRO_CACHE_FILENAME = "antigravity-pro-quota.json"
+GEMINI_PROVIDERS = {"antigravity", "antigravity_pro"}
 ANTIGRAVITY_WINDOW_KEYS = (
     "gemini",
     "third_party",
@@ -222,6 +225,8 @@ def effective_weekly_floor(
     safety_raw = float(min_floor)
     safety = safety_raw if math.isfinite(safety_raw) and safety_raw > 0 else 0.0
     return min(base, max(safety, base * (seconds_left / window_secs)))
+
+
 CREDIT_ROW_NAME = "claude_credit"
 CREDIT_ROW_LABEL = "Claude API credit (Cr)"
 CREDIT_SURPLUS_MIN_LEFT_PERCENT = 10
@@ -3032,6 +3037,20 @@ def collect_usage(
             None,
         ),
         (
+            "antigravity_pro",
+            "Antigravity Pro Gemini (AgP)",
+            # The profile-specific cache is the opt-in. A scoped request
+            # can also initialize it without probing ordinary Antigravity.
+            lambda: (
+                providers is not None
+                or (state_dir / ANTIGRAVITY_PRO_CACHE_FILENAME).is_file()
+            ),
+            _refresh_antigravity,
+            ANTIGRAVITY_PRO_CACHE_FILENAME,
+            lambda usage: usage.gemini_weekly if prefer_weekly else usage.gemini,
+            [*default_antigravity_command(), "--profile", "pro"],
+        ),
+        (
             "kimi",
             "Kimi coding (Km)",
             lambda: _provider_usage_module("kimi_usage").key_available(),
@@ -3126,7 +3145,9 @@ def collect_usage(
                     ),
                     session_window=(
                         usage.gemini_session
-                        if prefer_weekly and name == "antigravity" and usage is not None
+                        if prefer_weekly
+                        and name in GEMINI_PROVIDERS
+                        and usage is not None
                         else None
                     ),
                 )
@@ -3786,6 +3807,25 @@ def usage_plan_state(row: UsageRow, now: int) -> str:
     window = row.window
     if row.stale or window is None:
         return "unknown"
+    gemini_weekly = (
+        row.name in GEMINI_PROVIDERS
+        and window.window_seconds > SURPLUS_RESET_WINDOW_SECS
+    )
+    if gemini_weekly:
+        if window.resets_at is not None and window.resets_at <= now:
+            return "unknown"
+        floor = effective_weekly_floor(
+            ANTIGRAVITY_WEEKLY_RESERVE_FLOOR, window.resets_at, now
+        )
+        # Both native and local meters round to the nearest whole percent.
+        # Require the lower edge of that interval to clear the reserve.
+        if window.remaining_percent - 0.5 <= floor:
+            return "conserve"
+        session = _live_usage_session(row, now)
+        if session is not None and session.remaining_percent <= 5:
+            return "conserve"
+        if session is None and row.name == "antigravity_pro":
+            return "unknown"
     if window.resets_at is None:
         # A full long window has capacity, but no active reset to race.
         if (window.used_percent, window.remaining_percent) == (
@@ -3819,15 +3859,10 @@ def usage_plan_state(row: UsageRow, now: int) -> str:
         and health >= SURPLUS_HEALTH
     ):
         return "surplus"
-    if row.name == "antigravity" and window.window_seconds > SURPLUS_RESET_WINDOW_SECS:
-        floor = effective_weekly_floor(
-            ANTIGRAVITY_WEEKLY_RESERVE_FLOOR, window.resets_at, now
-        )
-        return "conserve" if remaining <= 0 or remaining <= floor else "on_pace"
+    if gemini_weekly:
+        return "on_pace"
     weekly_floor = (
-        effective_weekly_floor(
-            ANTIGRAVITY_WEEKLY_RESERVE_FLOOR, window.resets_at, now
-        )
+        effective_weekly_floor(ANTIGRAVITY_WEEKLY_RESERVE_FLOOR, window.resets_at, now)
         if window.window_seconds > SURPLUS_RESET_WINDOW_SECS
         else float(ANTIGRAVITY_WEEKLY_RESERVE_FLOOR)
     )

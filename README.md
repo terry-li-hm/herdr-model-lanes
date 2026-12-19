@@ -294,7 +294,12 @@ each reader's cache. A failed provider prints `n/a` with its error without
 suppressing the others; the exit code is nonzero only if every provider
 fails or the invocation is invalid.
 
-Use `ag usage --json --providers codex claude antigravity antigravity_claude` to read only those quota rows. This skips all other provider checks. The two Antigravity rows share one reading. Without `--providers`, the report still covers all configured sources.
+Use `ag usage --json --providers codex claude antigravity antigravity_claude`
+to check only those rows. The two ordinary Antigravity rows share one reading.
+`ag usage --providers antigravity_pro` reads Gemini on the separate Pro profile
+through the native CLI. Once its cache exists, unfiltered reports include
+`Antigravity Pro Gemini (AgP)` and refresh it independently. A failed Pro probe
+never substitutes the ordinary balance.
 
 `ag usage --plan` takes the full report and adds a read-only planning state to every row. `unknown`
 means the window is missing, stale or expired. A missing reset time also gives
@@ -306,9 +311,16 @@ and has a remaining quota share at least twice its remaining time share.
 Outside that surplus case, weekly windows use a time-decayed reserve floor that
 holds at 20% outside the final 48 hours before reset and tapers linearly down to
 a 3% minimum safety floor inside the final 48 hours (rejecting 0% remaining and
-failing closed to 20% on missing or stale reset times). Antigravity Gemini
-weekly is `conserve` at or below that floor and `on_pace` above it regardless
-of pace. Other weekly windows, including Codex (with banked-reset expiry
+failing closed to 20% on missing or stale reset times).
+
+For both Antigravity Gemini profiles, the lower edge of the rounded weekly
+reading must clear the floor. A displayed 7% may be as low as 6.5%. A weekly
+balance within reserve or a live five-hour balance at or below 5% gives
+`conserve` even near reset. Pro without a five-hour reading is `unknown` unless
+its weekly reserve already requires conservation. Otherwise Gemini is
+`on_pace` or `surplus`.
+
+Other weekly windows, including Codex (with banked-reset expiry
 substitution) and the Antigravity Claude/GPT pool, are `conserve` below that
 effective weekly floor or when more than 5% behind pace; this tolerance absorbs
 rounded provider data. Short windows (48 hours or less), including the Gemini

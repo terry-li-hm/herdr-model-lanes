@@ -294,6 +294,76 @@ class UsageCommandTests(HermeticUsageTests):
         self.assertFalse(providers["antigravity_claude"]["stale"])
         self.assertIsNone(providers["antigravity_claude"]["error"])
 
+    def test_pro_plan_uses_its_own_profile_and_cache_even_when_ultra_is_healthy(self):
+        path = Path(self.tmp.name) / "antigravity-pro-quota.json"
+        path.touch()
+        weekly = window(100, 0, 60_320)
+        exhausted = quota.AntigravityUsage(weekly, NOW, gemini_weekly=weekly)
+        calls = []
+
+        def refresh(force, cache_path, now, command):
+            calls.append((force, cache_path, command))
+            if cache_path == path:
+                return exhausted, False, None
+            return ANTIGRAVITY_OK, False, None
+
+        with mock.patch.object(quota, "_refresh_antigravity", refresh):
+            code, encoded = self.run_usage(["--plan", "--json"])
+            self.assertEqual(code, 0)
+            rows = json.loads(encoded)["providers"]
+            self.assertEqual(rows["antigravity"]["remaining_percent"], 90)
+            self.assertEqual(rows["antigravity_pro"]["remaining_percent"], 0)
+            self.assertEqual(rows["antigravity_pro"]["state"], "conserve")
+            self.assertEqual(rows["antigravity_pro"]["resets_at"], weekly.resets_at)
+            self.assertNotIn("session_remaining_percent", rows["antigravity_pro"])
+            self.assertIn(
+                (
+                    False,
+                    path,
+                    [*quota.default_antigravity_command(), "--profile", "pro"],
+                ),
+                calls,
+            )
+            _, report = self.run_usage(["--plan"])
+            self.assertIn("Antigravity Pro Gemini (AgP) 0%!! · 16h [conserve]", report)
+            calls.clear()
+            self.run_usage(["--providers", "antigravity"])
+            self.assertEqual(len(calls), 1)
+            self.assertIsNone(calls[0][2])
+            calls.clear()
+            self.run_usage(["--refresh", "--providers", "antigravity_pro"])
+            self.assertEqual(
+                calls,
+                [
+                    (
+                        True,
+                        path,
+                        [*quota.default_antigravity_command(), "--profile", "pro"],
+                    )
+                ],
+            )
+
+    def test_pro_plan_never_treats_a_stale_or_blocked_session_as_headroom(self):
+        path = Path(self.tmp.name) / "antigravity-pro-quota.json"
+        path.touch()
+        weekly = window(10, 90, 86_400)
+        for session, stale, expected in (
+            (window(100, 0, 3600, 18_000), False, "conserve"),
+            (window(95, 5, 3600, 18_000), False, "conserve"),
+            (window(20, 80, 3600, 18_000), True, "unknown"),
+            (window(20, 80, -1, 18_000), False, "unknown"),
+            (None, False, "unknown"),
+            (window(20, 80, 3600, 18_000), False, "surplus"),
+        ):
+            with self.subTest(session=session, stale=stale):
+                reading = quota.AntigravityUsage(
+                    session or weekly, NOW, gemini_weekly=weekly, gemini_session=session
+                )
+                self.stub_refresh("antigravity", reading, stale=stale)
+                _, encoded = self.run_usage(["--plan", "--json"])
+                pro = json.loads(encoded)["providers"]["antigravity_pro"]
+                self.assertEqual(pro["state"], expected)
+
     def test_antigravity_plans_both_pools_on_weekly_but_live_json_uses_5h(self) -> None:
         gemini_session = window(87, 13, 3 * 3_600, 18_000)
         claude_session = window(93, 7, 2 * 3_600, 18_000)
@@ -592,9 +662,17 @@ class UsageCommandTests(HermeticUsageTests):
         two_days = 48 * 3_600
         cases = (
             ("no remaining quota", window(100, 0, 3_600), "conserve"),
-            ("at 3% safety floor near reset is not surplus", window(97, 3, 3_600), "on_pace"),
+            (
+                "at 3% safety floor near reset is not surplus",
+                window(97, 3, 3_600),
+                "on_pace",
+            ),
             ("below 3% safety floor near reset", window(98, 2, 3_600), "conserve"),
-            ("above 3% safety floor near reset is surplus", window(96, 4, 3_600), "surplus"),
+            (
+                "above 3% safety floor near reset is surplus",
+                window(96, 4, 3_600),
+                "surplus",
+            ),
             # A long synthetic window keeps health above 2 even past the reset limit.
             (
                 "reset just outside 48 hours",
@@ -642,9 +720,7 @@ class UsageCommandTests(HermeticUsageTests):
         )
         for label, hours, expected in cases_20:
             with self.subTest(base=20, label=label):
-                actual = quota.effective_weekly_floor(
-                    20, NOW + int(hours * 3_600), NOW
-                )
+                actual = quota.effective_weekly_floor(20, NOW + int(hours * 3_600), NOW)
                 self.assertAlmostEqual(actual, expected, places=6)
                 self.assertGreaterEqual(actual, 3.0)
 
@@ -660,16 +736,12 @@ class UsageCommandTests(HermeticUsageTests):
         )
         for label, hours, expected in cases_25:
             with self.subTest(base=25, label=label):
-                actual = quota.effective_weekly_floor(
-                    25, NOW + int(hours * 3_600), NOW
-                )
+                actual = quota.effective_weekly_floor(25, NOW + int(hours * 3_600), NOW)
                 self.assertAlmostEqual(actual, expected, places=6)
                 self.assertGreaterEqual(actual, 3.0)
 
         # Clamping never raises a base floor smaller than the safety cushion.
-        self.assertEqual(
-            quota.effective_weekly_floor(2, NOW + 24 * 3_600, NOW), 2.0
-        )
+        self.assertEqual(quota.effective_weekly_floor(2, NOW + 24 * 3_600, NOW), 2.0)
 
         for label, bad_reset in (
             ("missing", None),
@@ -683,12 +755,8 @@ class UsageCommandTests(HermeticUsageTests):
             ("inf", float("inf")),
         ):
             with self.subTest(fail_closed=label):
-                self.assertEqual(
-                    quota.effective_weekly_floor(20, bad_reset, NOW), 20.0
-                )
-                self.assertEqual(
-                    quota.effective_weekly_floor(25, bad_reset, NOW), 25.0
-                )
+                self.assertEqual(quota.effective_weekly_floor(20, bad_reset, NOW), 20.0)
+                self.assertEqual(quota.effective_weekly_floor(25, bad_reset, NOW), 25.0)
 
     def test_surplus_always_clears_effective_weekly_floor(self) -> None:
         for hours in (48, 36, 24, 19.7, 12, 7.2, 6, 5.76, 3, 2.5, 1):
@@ -749,7 +817,13 @@ class UsageCommandTests(HermeticUsageTests):
             ("21% behind linear pace mid-week", window(79, 21, 4 * 86_400), "on_pace"),
             ("20% at reserve floor at 66h", window(80, 20, 66 * 3_600), "conserve"),
             ("20% at reserve floor at 48h", window(80, 20, 48 * 3_600), "conserve"),
-            ("19% below reserve floor mid-week", window(81, 19, 4 * 86_400), "conserve"),
+            (
+                "19% below reserve floor mid-week",
+                window(81, 19, 4 * 86_400),
+                "conserve",
+            ),
+            ("rounded 7% straddles 6.98% floor", window(93, 7, 60_320), "conserve"),
+            ("8% clears 6.98% floor", window(92, 8, 60_320), "on_pace"),
             ("11% above tapered floor at 24h", window(89, 11, 24 * 3_600), "on_pace"),
             ("10% at tapered floor at 24h", window(90, 10, 24 * 3_600), "conserve"),
             (
@@ -2941,7 +3015,7 @@ options:
   --providers PROVIDER [PROVIDER ...]
                         Read only the selected quota rows. Choices: codex,
                         claude, grok, glm, antigravity, antigravity_claude,
-                        kimi, cursor
+                        antigravity_pro, kimi, cursor
 """
     )
     for flag, code, stdout, stderr in (
