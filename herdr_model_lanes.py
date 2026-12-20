@@ -780,8 +780,11 @@ def parse_claude_usage(payload: dict, fetched_at: int) -> ClaudeUsage:
 def _countdown(resets_at: int | None, now: int) -> str:
     if resets_at is None:
         return ""
-    seconds_left = max(resets_at - now, 0)
-    days, remainder = divmod(seconds_left, 86_400)
+    return _duration(max(resets_at - now, 0))
+
+
+def _duration(seconds: int) -> str:
+    days, remainder = divmod(seconds, 86_400)
     hours, remainder = divmod(remainder, 3_600)
     if days:
         return f"{days}d{hours}h"
@@ -3812,6 +3815,73 @@ def _credit_plan_state(pool: CreditPool, seconds_to_refill: int) -> str:
     return "on_pace"
 
 
+@dataclass(frozen=True)
+class CodexPace:
+    elapsed_seconds: int
+    points_per_day: float | None
+    projected_empty_at: int | None
+    bank_expires_at: int | None
+
+
+def codex_weekly_pace(row: UsageRow, now: int) -> CodexPace | None:
+    """Estimate this week's run rate, never assuming a banked reset is used."""
+    window = row.window
+    if (
+        row.name != "codex"
+        or row.stale
+        or row.error
+        or window is None
+        or window.window_seconds != ROUTE_WINDOW_SECONDS
+        or window.resets_at is None
+        or not now < window.resets_at <= now + window.window_seconds
+    ):
+        return None
+    elapsed = window.window_seconds - (window.resets_at - now)
+    expiry = next(
+        (
+            credit.expires_at
+            for credit in _active_reset_credits(row.reset_credits, now)
+            if credit.reset_type == "codexRateLimits"
+            and credit.expires_at < window.resets_at
+        ),
+        None,
+    )
+    # A partial first day overweights a single burst. Use the current window
+    # only: a new clock automatically drops the old plan's consumption.
+    rate = None
+    empty_at = now if window.remaining_percent == 0 else None
+    if elapsed >= 86_400:
+        rate = window.used_percent * 86_400 / elapsed
+        if window.used_percent:
+            seconds = round(window.remaining_percent * elapsed / window.used_percent)
+            if now + seconds < window.resets_at:
+                empty_at = now + seconds
+    return CodexPace(elapsed, rate, empty_at, expiry)
+
+
+def _codex_pace_line(pace: CodexPace, now: int) -> str:
+    parts = [f"Codex pace over ~{_duration(pace.elapsed_seconds)}"]
+    if pace.points_per_day is not None:
+        parts.append(f"{pace.points_per_day:.1f} pts/day")
+    if pace.projected_empty_at == now:
+        parts.append("empty")
+    elif pace.points_per_day is None:
+        parts.append("first 24h, too early to project")
+    elif pace.projected_empty_at is None:
+        parts.append("likely to last until refresh")
+    else:
+        estimate = f"empty in ~{_countdown(pace.projected_empty_at, now)}"
+        if pace.bank_expires_at is not None:
+            if pace.projected_empty_at < pace.bank_expires_at:
+                estimate += " before bank expiry"
+            else:
+                estimate += " at or after bank expiry"
+        parts.append(estimate)
+    if pace.bank_expires_at is not None:
+        parts.append("expiry is not a refill")
+    return " · ".join(parts)
+
+
 def usage_plan_state(row: UsageRow, now: int) -> str:
     """Classify a quota row for read-only capacity planning."""
     window = row.window
@@ -3851,17 +3921,7 @@ def usage_plan_state(row: UsageRow, now: int) -> str:
     if row.credit_pool is not None:
         return _credit_plan_state(row.credit_pool, window.resets_at - now)
     remaining = max(0, min(100, window.remaining_percent))
-    if remaining > 0 and row.reset_credits:
-        earliest = next(
-            (
-                credit
-                for credit in _active_reset_credits(row.reset_credits, now)
-                if credit.reset_type == "codexRateLimits"
-            ),
-            None,
-        )
-        if earliest is not None and earliest.expires_at < window.resets_at:
-            window = replace(window, resets_at=earliest.expires_at)
+    # A banked credit's expiry neither refills nor shortens this window.
     health = _lane_health(window, now)
     if (
         remaining > WEEKLY_SAFETY_FLOOR
@@ -3963,17 +4023,14 @@ def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
         if pool is not None:
             # After the provider rows; the exit code still counts providers only.
             rows = [*rows, credit_usage_row(pool)]
-    codex_credits = next(
-        (
-            _active_reset_credits(row.reset_credits, now)
-            for row in rows
-            if row.name == "codex"
-        ),
-        (),
-    )
+    codex = next((row for row in rows if row.name == "codex"), None)
+    codex_credits = _active_reset_credits(codex.reset_credits, now) if codex else ()
     pace = None
+    codex_pace = None
     fable_anomaly = None
     if args.plan:
+        if codex is not None:
+            codex_pace = codex_weekly_pace(codex, now)
         pace = _planned_claude_main_pace(state_dir, now)
         fable_anomaly = _planned_fable_anomaly(
             state_dir,
@@ -4020,6 +4077,8 @@ def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
                 ]
             providers[row.name] = provider
         payload = {"providers": providers}
+        if codex_pace is not None:
+            payload["codex_pace"] = asdict(codex_pace)
         if pace is not None:
             payload["recommendation"] = _usage_recommendation(rows, now)
             payload["claude_main_pace"] = _claude_main_pace_payload(pace)
@@ -4076,6 +4135,8 @@ def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
                 _format_credit_expiry(credit.expires_at) for credit in codex_credits
             )
             print(f"Codex banked resets ({len(codex_credits)}): {expiries}")
+        if codex_pace is not None:
+            print(_codex_pace_line(codex_pace, now))
         if pace is not None:
             for line in _claude_main_pace_lines(pace, fable_anomaly=fable_anomaly):
                 print(line)

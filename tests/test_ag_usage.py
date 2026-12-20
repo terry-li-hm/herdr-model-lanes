@@ -192,10 +192,12 @@ class UsageCommandTests(HermeticUsageTests):
         self.assertEqual(plain_lines[0], codex_line)
         self.assertEqual(plain_lines[7], summary)
         planned_lines = planned.splitlines()
-        self.assertEqual(planned_lines[0], f"{codex_line} [surplus]")
+        self.assertEqual(planned_lines[0], f"{codex_line} [on_pace]")
         self.assertEqual(planned_lines[7], summary)
-        self.assertTrue(planned_lines[8].startswith("Main Claude weekly pace:"))
-        self.assertTrue(planned_lines[9].startswith("surplus Codex weekly (Cx):"))
+        self.assertIn("first 24h", planned_lines[8])
+        self.assertIn("expiry is not a refill", planned_lines[8])
+        self.assertTrue(planned_lines[9].startswith("Main Claude weekly pace:"))
+        self.assertTrue(planned_lines[10].startswith("no expiring surplus"))
 
         for argv in (["--json"], ["--plan", "--json"]):
             with self.subTest(argv=argv):
@@ -220,7 +222,7 @@ class UsageCommandTests(HermeticUsageTests):
                     ],
                 }
                 if "--plan" in argv:
-                    expected["state"] = "surplus"
+                    expected["state"] = "on_pace"
                 self.assertEqual(providers["codex"], expected)
                 credit_keys = {
                     "available_reset_credits",
@@ -619,7 +621,83 @@ class UsageCommandTests(HermeticUsageTests):
                 )
                 self.assertEqual(quota.usage_plan_state(row, NOW), expected)
 
-    def test_plan_state_only_uses_eligible_earlier_credits(self) -> None:
+    def test_codex_pace_compares_exhaustion_with_expiry_without_adding_quota(self):
+        day = 86_400
+        weekly = window(60, 40, 4 * day)
+        credits = (
+            quota.CodexResetCredit(NOW + day, status="used"),
+            quota.CodexResetCredit(NOW + day, reset_type="other"),
+            quota.CodexResetCredit(NOW + 3 * day),
+        )
+        self.stub_refresh("codex", quota.CodexUsage(weekly, NOW, "pro", credits))
+        _, encoded = self.run_usage(["--plan", "--json"])
+        plan = json.loads(encoded)
+        self.assertEqual(plan["providers"]["codex"]["state"], "conserve")
+        self.assertEqual(plan["providers"]["codex"]["resets_at"], NOW + 4 * day)
+        self.assertEqual(
+            plan["codex_pace"],
+            {
+                "elapsed_seconds": 3 * day,
+                "points_per_day": 20.0,
+                "projected_empty_at": NOW + 2 * day,
+                "bank_expires_at": NOW + 3 * day,
+            },
+        )
+        _, text = self.run_usage(["--plan"])
+        self.assertIn("20.0 pts/day", text)
+        self.assertIn("empty in ~2d0h before bank expiry", text)
+        _, raw = self.run_usage(["--json"])
+        self.assertNotIn("codex_pace", json.loads(raw))
+
+    def test_codex_pace_restarts_and_does_not_forecast_past_refresh(self):
+        day = 86_400
+        for used, time_left, rate, empty in (
+            (95, 6 * day + 1, None, None),
+            (25, 6 * day, 25.0, NOW + 3 * day),
+            (0, 5 * day, 0.0, None),
+            (20, 3 * day, 5.0, None),
+            (100, 6 * day + 1, None, NOW),
+        ):
+            with self.subTest(used=used, time_left=time_left):
+                weekly = window(used, 100 - used, time_left)
+                credit = quota.CodexResetCredit(weekly.resets_at)
+                row = quota.UsageRow("codex", "Cx", weekly, False, None, (credit,))
+                pace = quota.codex_weekly_pace(row, NOW)
+                self.assertEqual(pace.points_per_day, rate)
+                self.assertEqual(pace.projected_empty_at, empty)
+                self.assertIsNone(pace.bank_expires_at)
+
+    def test_codex_plan_follows_new_clock_after_reset(self):
+        day = 86_400
+        old = window(60, 40, 4 * day)
+        credit = quota.CodexResetCredit(NOW + day)
+        self.stub_refresh("codex", quota.CodexUsage(old, NOW, "pro", (credit,)))
+        _, report = self.run_usage(["--plan"])
+        self.assertIn("empty in ~2d0h at or after bank expiry", report)
+
+        new = window(0, 100, 7 * day)
+        self.stub_refresh("codex", quota.CodexUsage(new, NOW, "pro"))
+        _, encoded = self.run_usage(["--plan", "--json"])
+        plan = json.loads(encoded)
+        self.assertEqual(plan["providers"]["codex"]["resets_at"], new.resets_at)
+        self.assertIsNone(plan["codex_pace"]["bank_expires_at"])
+        self.assertIsNone(plan["codex_pace"]["projected_empty_at"])
+        self.assertIsNone(plan["codex_pace"]["points_per_day"])
+
+    def test_codex_pace_requires_a_reliable_weekly_window(self):
+        for weekly, stale, error in (
+            (None, False, None),
+            (window(15, 85, None), False, None),
+            (window(15, 85, 0), False, None),
+            (window(15, 85, 8 * 86_400), False, None),
+            (window(15, 85, 3600, 18_000), False, None),
+            (CODEX_OK.weekly, True, None),
+            (CODEX_OK.weekly, False, "unavailable"),
+        ):
+            row = quota.UsageRow("codex", "Cx", weekly, stale, error)
+            self.assertIsNone(quota.codex_weekly_pace(row, NOW))
+
+    def test_plan_state_never_substitutes_a_credit_for_weekly_refresh(self) -> None:
         weekly = window(11, 89, 6 * 86_400 + 13 * 3_600)
         later = quota.CodexResetCredit(NOW + 8 * 86_400)
         early = quota.CodexResetCredit(NOW + 19 * 3_600)
@@ -631,14 +709,14 @@ class UsageCommandTests(HermeticUsageTests):
             quota.CodexResetCredit(NOW + 2, reset_type="otherResetType"),
         )
         cases = (
-            ("earlier credit", weekly, False, (*ineligible, early), "surplus"),
+            ("earlier credit", weekly, False, (*ineligible, early), "on_pace"),
             ("no eligible credit", weekly, False, ineligible, "on_pace"),
             (
-                "earlier reset improves pace without triggering surplus",
+                "earlier expiry cannot rescue a fast spend rate",
                 window(35, 65, 6 * 86_400),
                 False,
                 (quota.CodexResetCredit(NOW + 3 * 86_400),),
-                "on_pace",
+                "conserve",
             ),
             ("zero quota", window(100, 0, 6 * 86_400), False, (early,), "conserve"),
             ("stale", weekly, True, (early,), "unknown"),
@@ -780,11 +858,11 @@ class UsageCommandTests(HermeticUsageTests):
                             )
                             self.assertGreater(remaining, floor)
 
-    def test_plan_state_codex_banked_reset_tapers_weekly_floor(self) -> None:
+    def test_plan_state_codex_banked_reset_preserves_weekly_floor(self) -> None:
         weekly = window(88, 12, 5 * 86_400)
         banked_20h = quota.CodexResetCredit(NOW + 20 * 3_600)
         row = quota.UsageRow("codex", "Cx", weekly, False, None, (banked_20h,))
-        self.assertEqual(quota.usage_plan_state(row, NOW), "on_pace")
+        self.assertEqual(quota.usage_plan_state(row, NOW), "conserve")
 
         # Without banked reset, 12% at 5 days out stays conserved.
         no_credit_row = quota.UsageRow("codex", "Cx", weekly, False, None)

@@ -326,12 +326,27 @@ at or below 5% gives
 its weekly reserve already requires conservation. Otherwise Gemini is
 `on_pace` or `surplus`.
 
-Other weekly windows, including Codex (with banked-reset expiry
-substitution) and the Antigravity Claude/GPT pool, are `conserve` below that
+Other weekly windows, including Codex and the Antigravity Claude/GPT
+pool, are `conserve` below that
 effective weekly floor or when more than 5% behind pace; this tolerance absorbs
 rounded provider data. Short windows (48 hours or less), including the Gemini
 five-hour fallback, keep the flat 20% floor and 5% pace tolerance. Otherwise
 they are `on_pace`. The picker is unchanged.
+
+Codex uses the scheduled weekly refresh for all planning thresholds.
+A [banked reset](https://help.openai.com/en/articles/20001498-how-resets-work-in-codex)
+can expire unused. Its expiry is not a refill. If redemption restarts the
+week, check the new refresh time rather than counting both schedules.
+
+The plan estimates Codex pace from the percentage used since the inferred
+start of the current seven-day window. After the first 24 hours it projects
+whether that pace would exhaust the balance before refresh. A burst can
+distort the estimate. No history or account identifiers are stored for this
+calculation. In planned JSON, `codex_pace` is omitted without a reliable
+window. It reports `elapsed_seconds`, `points_per_day` (null on day one),
+`projected_empty_at` (Unix seconds, null without projected exhaustion this
+week) and `bank_expires_at` (only the first available Codex reset expiring
+before refresh). These estimates never redeem a reset or launch work.
 
 When there is surplus, the summary recommends: “work down the ready,
 verifiable job list; do not create work for quota alone”. Capacity is not
