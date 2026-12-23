@@ -78,7 +78,7 @@ def record(directory: Path, source: str, fetched_at: int, **windows) -> None:
         return
 
 
-def _summarize(samples: list[tuple[int, int, int]], now: int) -> dict:
+def _summarize(name: str, samples: list[tuple[int, int, int]], now: int) -> dict:
     first = previous = samples[0]
     max_gap = 0
     measured_seconds = 0
@@ -93,6 +93,13 @@ def _summarize(samples: list[tuple[int, int, int]], now: int) -> dict:
         count += 1
         gap = timestamp - old_time
         max_gap = max(max_gap, gap)
+        # Idle five-hour meters can quote "five hours from now" on every read.
+        sliding_idle = (
+            name.endswith(".session")
+            and old_left == left == 100
+            and abs(old_reset - old_time - 5 * HOUR) <= CLOCK_TOLERANCE
+            and abs(reset - timestamp - 5 * HOUR) <= CLOCK_TOLERANCE
+        )
         kind = None
         if timestamp >= old_reset:
             kind = "window_crossed"
@@ -102,7 +109,7 @@ def _summarize(samples: list[tuple[int, int, int]], now: int) -> dict:
                 if reset > old_reset + CLOCK_TOLERANCE
                 else "balance_rise"
             )
-        elif abs(reset - old_reset) > CLOCK_TOLERANCE:
+        elif not sliding_idle and abs(reset - old_reset) > CLOCK_TOLERANCE:
             kind = "deadline_changed"
         if kind:
             events.append(
@@ -173,7 +180,8 @@ def report(directory: Path, now: int, *, start: bool = False) -> dict:
         "ends_at": started + WEEK,
         "active": started <= now < started + WEEK,
         "windows": {
-            name: _summarize(samples, now) for name, samples in sorted(series.items())
+            name: _summarize(name, samples, now)
+            for name, samples in sorted(series.items())
         },
     }
 
@@ -195,7 +203,7 @@ def display(result: dict) -> str:
             pace = "stale; no rate"
         last = datetime.fromtimestamp(row["last_at"]).strftime("%m-%d %H:%M")
         lines.append(
-            f"{name}: {row['remaining_percent']}% at {last}, {row['samples']} samples, {pace}, max gap {row['max_gap_seconds'] / HOUR:.1f}h"
+            f"{name}: {row['remaining_percent']}% at {last}, samples: {row['samples']}, {pace}, max gap {row['max_gap_seconds'] / HOUR:.1f}h"
         )
         lines.append(
             f"  observed drop: {row['observed_drop_points']} pts across "

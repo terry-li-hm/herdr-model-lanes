@@ -139,6 +139,28 @@ def test_changed_deadline_and_missing_windows(tmp_path, command):
     assert weekly["observed_drop_points"] == 0
 
 
+def test_idle_session_rolls_without_emitting_repeated_changes(tmp_path, command):
+    command("--observe-week")
+    for offset, left, until_reset in [
+        (0, 100, 5 * HOUR + 4),
+        (77, 100, 5 * HOUR + 4),
+        (200, 100, 3 * HOUR),
+        (400, 90, 4 * HOUR),
+    ]:
+        timestamp = START + offset
+        session = lanes.QuotaWindow(100 - left, left, timestamp + until_reset, 5 * HOUR)
+        lanes.save_antigravity_cache(
+            tmp_path / lanes.ANTIGRAVITY_PRO_CACHE_FILENAME,
+            lanes.AntigravityUsage(session, timestamp, gemini_session=session),
+        )
+    report = command(now=START + 400)["windows"]["antigravity_pro.session"]
+    assert report["samples"] == 4
+    assert [event["to_at"] for event in report["events"]] == [
+        START + 200,
+        START + 400,
+    ]
+
+
 def test_bad_header_and_refresh_rejection(tmp_path, command):
     path = tmp_path / "quota-observation.jsonl"
     path.write_text("bad header")

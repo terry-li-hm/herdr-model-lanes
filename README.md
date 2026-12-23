@@ -374,9 +374,11 @@ trial. No prompts, account identifiers or per-task costs are collected.
 
 The rate is the observed drop in percentage points per hour since the last
 break, with at least one hour of evidence. A rise, deadline change over one
-minute, crossed window or gap over six hours breaks the series. Stale readings
-have no current rate. The total drop sums only comparable intervals across
-all segments, not changes across breaks. A rise with a later deadline before the old deadline is
+minute, crossed window or gap over six hours breaks the series. Two full
+session readings that both show five hours from now are an idle clock,
+not a deadline change. Stale readings have no current rate. The total drop
+sums only comparable intervals across all segments, not changes across
+breaks. A rise with a later deadline before the old deadline is
 only a possible early refill. Check plan, account and credit history separately:
 these readings cannot identify the cause or distinguish simultaneous users.
 Do not compare percentages across plans as if they were token counts.
