@@ -3106,7 +3106,7 @@ raise SystemExit(code)
 
     usage_line = (
         b"usage: ag usage [-h] [--json] [--refresh] "
-        b"[--plan | --providers PROVIDER [PROVIDER ...]]\n"
+        b"[--plan | --observe-week | --history | --providers PROVIDER [PROVIDER ...]]\n"
     )
     help_text = (
         usage_line
@@ -3124,6 +3124,9 @@ options:
   --refresh             Bypass each reader's cache and query the provider now
   --plan                Add planning states and a quota-capacity
                         recommendation
+  --observe-week        Start a one-week local observation of fresh Codex and
+                        Gemini reads; no polling
+  --history             Report local observations without contacting providers
   --providers PROVIDER [PROVIDER ...]
                         Read only the selected quota rows. Choices: codex,
                         claude, grok, glm, antigravity, antigravity_claude,

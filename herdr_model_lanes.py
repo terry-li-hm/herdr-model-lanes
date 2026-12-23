@@ -58,6 +58,16 @@ def _usage_parser(*, add_help: bool = True) -> argparse.ArgumentParser:
         help="Add planning states and a quota-capacity recommendation",
     )
     scope.add_argument(
+        "--observe-week",
+        action="store_true",
+        help="Start a one-week local observation of fresh Codex and Gemini reads; no polling",
+    )
+    scope.add_argument(
+        "--history",
+        action="store_true",
+        help="Report local observations without contacting providers",
+    )
+    scope.add_argument(
         "--providers",
         nargs="+",
         choices=_USAGE_PROVIDER_KEYS,
@@ -1217,6 +1227,10 @@ def save_codex_cache(path: Path, usage: CodexUsage) -> None:
         payload["reset_credit_bank"] = asdict(bank)
     _save_json(path, payload)
     _append_codex_reset_history(path.with_name(CODEX_RESET_HISTORY_FILENAME), usage)
+    if path.name == CODEX_CACHE_FILENAME:
+        from quota_observation import record
+
+        record(path.parent, "codex", usage.fetched_at, weekly=usage.weekly)
 
 
 def _load_reset_credit_bank(
@@ -1416,6 +1430,20 @@ def save_antigravity_cache(path: Path, usage: AntigravityUsage) -> None:
             payload[key] = _antigravity_window_to_dict(window)
     payload["fetched_at"] = usage.fetched_at
     _save_json(path, payload)
+    source = {
+        ANTIGRAVITY_CACHE_FILENAME: "antigravity",
+        ANTIGRAVITY_PRO_CACHE_FILENAME: "antigravity_pro",
+    }.get(path.name)
+    if source:
+        from quota_observation import record
+
+        record(
+            path.parent,
+            source,
+            usage.fetched_at,
+            weekly=usage.gemini_weekly,
+            session=usage.gemini_session,
+        )
 
 
 def _load_antigravity_window(raw: object) -> QuotaWindow | None:
@@ -3999,6 +4027,27 @@ def _run_usage(args: argparse.Namespace, now: int | None = None) -> int:
     if state_dir is None:  # defensive: _ensure_ag_state_dir always sets one
         print("ag usage: no state dir", file=sys.stderr)
         return 1
+    if args.observe_week or args.history:
+        from quota_observation import display, report
+
+        if args.refresh:
+            print(
+                "ag usage: observation commands do not refresh providers",
+                file=sys.stderr,
+            )
+            return 2
+        try:
+            result = report(state_dir, now, start=args.observe_week)
+            print(json.dumps(result) if args.json_mode else display(result))
+        except FileNotFoundError:
+            print(
+                "ag usage: no observation; start with --observe-week", file=sys.stderr
+            )
+            return 1
+        except (OSError, ValueError, TypeError, OverflowError, RecursionError):
+            print("ag usage: cannot read private quota observation", file=sys.stderr)
+            return 1
+        return 0
     if args.providers is None:
         if args.plan:
             rows = collect_usage(args.refresh, state_dir, now, prefer_weekly=args.plan)

@@ -356,6 +356,31 @@ includes `recommendation`.
 Kill rule: if Herdr's plugin action log shows no `route` invocation in the
 two weeks after landing, delete the route action.
 
+### One week of local quota observation
+
+Run `ag usage --observe-week` once to opt in. It starts a seven-day window
+without querying providers. Existing successful refreshes then record Codex
+weekly and the explicit Gemini weekly and five-hour balances for ordinary and
+Pro profiles separately. Run `ag usage --history` or `ag usage --history --json`
+to inspect the measurements offline. Neither command changes routing, sends
+alerts, redeems credits, or starts a polling job. With no refreshes there are
+no observations. A missing profile is not a zero balance.
+
+The owner-only `quota-observation.jsonl` in the plugin state directory holds
+timestamps, provider and window labels, remaining percentages and reset times.
+It stops growing after seven days. Repeating the start command never truncates
+or extends a trial. Keep the file for review; move it elsewhere before a new
+trial. No prompts, account identifiers or per-task costs are collected.
+
+The rate is the observed drop in percentage points per hour since the last
+break, with at least one hour of evidence. A rise, deadline change over one
+minute, crossed window or gap over six hours breaks the series. Stale readings
+have no current rate. The total drop sums only comparable intervals across
+all segments, not changes across breaks. A rise with a later deadline before the old deadline is
+only a possible early refill. Check plan, account and credit history separately:
+these readings cannot identify the cause or distinguish simultaneous users.
+Do not compare percentages across plans as if they were token counts.
+
 ### Optional local reports
 
 To show Claude weekly pace, Fable anomalies or the local API credit estimate in `ag usage --plan`, put the relevant folder names in `~/.config/herdr-model-lanes/reporting.json`. Keep this file private. These example names are invented:
